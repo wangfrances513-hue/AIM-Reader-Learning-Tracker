@@ -386,17 +386,16 @@
     }
   }
 
-  function speakCurrent() {
+  async function speakCurrent() {
     const entry = currentEntry();
     const label = entry && entry.label;
-    if (!label || !("speechSynthesis" in globalThis) || typeof SpeechSynthesisUtterance !== "function") {
+    if (!label || typeof globalThis.AimReadSpeech?.speak !== "function") {
       setStatus("Pronunciation is unavailable in this browser.", "error");
       return;
     }
-    speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(label);
-    utterance.lang = /^[\x00-\x7F]+$/.test(label) ? "en-US" : "zh-CN";
-    speechSynthesis.speak(utterance);
+    const language = /^[\x00-\x7F]+$/.test(label) ? "en-US" : "zh-CN";
+    const spoken = await globalThis.AimReadSpeech.speak(label, { language });
+    if (!spoken) setStatus("Pronunciation is unavailable in this browser.", "error");
   }
 
   async function applyReviewAction(action) {
