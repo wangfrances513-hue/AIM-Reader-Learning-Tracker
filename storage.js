@@ -5,7 +5,7 @@
   const DEFAULT_PROFILE_ID = normalizeProfileId(CONFIG.defaultProfileId);
   const CURRENT_VERSION = 3;
   const EXPORT_FORMAT_VERSION = 4;
-  const PLUGIN_VERSION = "1.2.8";
+  const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.2";
   const MUTATION_MESSAGE_TYPE = "AIMREAD_BROKER_MUTATION_V1";
   const LEGACY_VIDEO_SESSION_LOCATOR = Symbol("aimreadLegacyVideoSessionLocator");
   const FRIENDS_DELETE_FIELDS = Object.freeze({
@@ -1757,7 +1757,7 @@
           daily_exposures: incrementDailyExposureMap(duplicate.daily_exposures, date),
           last_seen_date: date,
           last_seen_at: nowIso(),
-          plugin_version: payload.plugin_version || duplicate.plugin_version || ""
+          plugin_version: payload.plugin_version || duplicate.plugin_version || PLUGIN_VERSION
         });
         const firstStage = firstReviewStageForItem(item);
         const hasOpenTask = data.review_tasks.some(task =>
@@ -1790,7 +1790,7 @@
         daily_exposures: incrementDailyExposureMap({}, date),
         last_seen_date: date,
         last_seen_at: nowIso(),
-        plugin_version: payload.plugin_version || ""
+        plugin_version: payload.plugin_version || PLUGIN_VERSION
       });
       const firstStage = firstReviewStageForItem(item);
       if (firstStage) createReviewTask(data, item.id, item.item_type, date, firstStage);

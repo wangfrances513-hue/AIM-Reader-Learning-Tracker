@@ -1,5 +1,7 @@
 var AIMREAD_CONFIG = {
   appName: "Aim Reader Learning Tracker",
+  pluginVersion: "1.3.6.2",
+  versionName: "V1.3.6.2 Stable",
   siteLabel: "aim-read.top",
   storageKey: "aimReaderLearningDataV2",
   defaultProfileId: "local_default",

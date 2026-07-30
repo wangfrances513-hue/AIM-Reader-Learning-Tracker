@@ -12,4 +12,9 @@ Publication hardening disables optional diagnostic logging and excludes
 personal records, test datasets, credentials, and signing material. Runtime
 record metadata now uses the same V1.3.6.2 version as the manifest.
 
+Pre-share verification centralizes runtime version metadata, ensures in-page
+word saves receive the current plugin version, restores configured review
+notifications, and aligns the review workspace with the shared review-stage
+configuration.
+
 Earlier internal development history is not included in this public changelog.

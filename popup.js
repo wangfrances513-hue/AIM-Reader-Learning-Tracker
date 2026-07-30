@@ -1,6 +1,6 @@
 const CONFIG = globalThis.AIMREAD_CONFIG || {};
-const PLUGIN_VERSION = "1.3.6.2";
-const POPUP_DISPLAY_VERSION = "1.3.6.2";
+const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.2";
+const POPUP_DISPLAY_VERSION = CONFIG.pluginVersion || "1.3.6.2";
 const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`;
 const DAILY_GOALS = { words: 20, friendsRounds: 2, readingWords: 5000 };
 const REVIEW_STAGES = [

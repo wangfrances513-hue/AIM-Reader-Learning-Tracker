@@ -564,18 +564,25 @@ async function checkReviewReminders() {
     const now = Date.now();
     if (state.lastStateKey === stateKey && state.lastReminderAt && now - state.lastReminderAt < repeatMs) return;
 
-    state.lastStateKey = stateKey;
-    state.lastReminderAt = now;
-    await chrome.storage.local.set({ [reminderKey]: state });
-
     const preview = due
       .slice(0, 5)
       .map(task => itemLabel(data, task))
       .filter(Boolean)
       .join(", ");
-    const notificationCreated = false;
+    const countLabel = `${due.length} review${due.length === 1 ? "" : "s"} due`;
+    const message = preview ? `${countLabel}: ${preview.slice(0, 160)}` : `${countLabel}.`;
+    const notificationCreated = await notify(
+      `aim-reader-review-${AimReadStore.dateKey()}`,
+      "Aim Reader review reminder",
+      message
+    );
+    if (notificationCreated) {
+      state.lastStateKey = stateKey;
+      state.lastReminderAt = now;
+      await chrome.storage.local.set({ [reminderKey]: state });
+    }
 
-    debugLog("reminder processed without system notification", {
+    debugLog("reminder processed", {
       due: due.length,
       notificationCreated
     });

@@ -22,7 +22,7 @@
     : ["CN_SUB", "EN_SUB", "NO_SUB"];
   const FRIENDS_SORT_MODES = ["latest", "earliest", "fewest"];
   const WORD_RE = /[A-Za-z][A-Za-z'-]*/g;
-  const CONTENT_VERSION = "V1.3.6.2 Stable";
+  const CONTENT_VERSION = CONFIG.versionName || "V1.3.6.2 Stable";
   const BILINGUAL_LABELS = Object.freeze({
     "More details": "更多信息",
     "Today": "今日",

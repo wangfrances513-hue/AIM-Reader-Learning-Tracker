@@ -48,7 +48,7 @@
   }
 
   function stages() {
-    const source = STORE && Array.isArray(STORE.stages) ? STORE.stages : CONFIG.review_stages;
+    const source = STORE && Array.isArray(STORE.stages) ? STORE.stages : CONFIG.reviewStages;
     return Array.isArray(source) && source.length
       ? source.map((stage) => ({
           id: normalizeText(stage.id),
