@@ -386,17 +386,42 @@
     }
   }
 
-  function speakCurrent() {
+  function cancelReviewOwnedSpeech() {
+    return globalThis.AimReadSpeech?.cancelOwnedSpeech?.() || false;
+  }
+
+  async function speakCurrent() {
     const entry = currentEntry();
     const label = entry && entry.label;
-    if (!label || !("speechSynthesis" in globalThis) || typeof SpeechSynthesisUtterance !== "function") {
+    if (!label) {
       setStatus("Pronunciation is unavailable in this browser.", "error");
-      return;
+      return false;
     }
-    speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(label);
-    utterance.lang = /^[\x00-\x7F]+$/.test(label) ? "en-US" : "zh-CN";
-    speechSynthesis.speak(utterance);
+
+    if (!/^[\x00-\x7F]+$/.test(label)) {
+      if (!("speechSynthesis" in globalThis) || typeof SpeechSynthesisUtterance !== "function") {
+        setStatus("Pronunciation is unavailable in this browser.", "error");
+        return false;
+      }
+      speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(label);
+      utterance.lang = "zh-CN";
+      speechSynthesis.speak(utterance);
+      return true;
+    }
+
+    if (typeof globalThis.AimReadSpeech?.speak !== "function") {
+      setStatus("Pronunciation is unavailable in this browser.", "error");
+      return false;
+    }
+    try {
+      const started = await globalThis.AimReadSpeech.speak(label);
+      if (!started) setStatus("Pronunciation is unavailable in this browser.", "error");
+      return started;
+    } catch {
+      setStatus("Pronunciation is unavailable in this browser.", "error");
+      return false;
+    }
   }
 
   async function applyReviewAction(action) {
@@ -431,8 +456,11 @@
   }
 
   function bindEvents() {
-    elements.close.addEventListener("click", () => globalThis.close());
-    elements.speak.addEventListener("click", speakCurrent);
+    elements.close.addEventListener("click", () => {
+      cancelReviewOwnedSpeech();
+      globalThis.close();
+    });
+    elements.speak.addEventListener("click", () => void speakCurrent());
     elements["details-toggle"].addEventListener("click", () => toggleDetails());
     elements.details.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && !elements.details.hidden) {
@@ -509,10 +537,13 @@
     calculateProgress,
     applyReviewAction,
     resolveReviewTheme,
+    speakCurrent,
+    cancelReviewOwnedSpeech,
   };
 
   globalThis.ReviewWorkspaceTestHooks = testHooks;
   if (!TEST_MODE) {
+    globalThis.addEventListener("pagehide", cancelReviewOwnedSpeech, { once: true });
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", init, { once: true });
     } else {

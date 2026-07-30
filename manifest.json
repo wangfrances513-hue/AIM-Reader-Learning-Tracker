@@ -36,6 +36,7 @@
         "config.js",
         "storage.js",
         "reading-activity.js",
+        "speech.js",
         "content.js"
       ],
       "all_frames": true,
