@@ -329,7 +329,8 @@
       handleReviewSidecarAction,
       boundedReviewSidecarProgress,
       handleRuntimeMessage,
-      handleClick
+      handleClick,
+      speak
     };
   } else {
     init();
@@ -628,6 +629,7 @@
 
   function handleReadingPageHide() {
     state.readingActivityClock?.pause("page hidden");
+    globalThis.AimReadSpeech?.cancelOwnedSpeech?.();
     updateReadingTimingStatus();
   }
 
@@ -1624,11 +1626,7 @@
     state.reviewSidecarRevealedTaskId = "";
     sidecar.hidden = true;
     sidecar.classList.remove("aimread-review-sidecar-open", "aimread-review-sidecar-overlay");
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // Pronunciation cleanup is best-effort only.
-    }
+    globalThis.AimReadSpeech?.cancelOwnedSpeech?.();
     const trigger = state.reviewSidecarTrigger?.isConnected
       ? state.reviewSidecarTrigger
       : document.querySelector('[data-action="open-review-sidecar"]');
@@ -4106,15 +4104,24 @@
   function speakSelection() {
     const text = selectionMeta().text || cleanText(state.articleRoot?.querySelector("p")?.innerText || "");
     if (!text) return toast("No text to speak.");
-    speak(text);
+    void speak(text);
   }
 
-  function speak(text) {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(trimText(text, 500));
-    utterance.lang = "en-US";
-    utterance.rate = 0.92;
-    window.speechSynthesis.speak(utterance);
+  async function speak(text) {
+    const clean = trimText(text, 500);
+    const controller = globalThis.AimReadSpeech;
+    if (!clean || typeof controller?.speak !== "function") {
+      toast("Pronunciation is unavailable in this browser.");
+      return false;
+    }
+    try {
+      const started = await controller.speak(clean);
+      if (!started) toast("Pronunciation is unavailable in this browser.");
+      return started;
+    } catch {
+      toast("Pronunciation is unavailable in this browser.");
+      return false;
+    }
   }
 
   function updateProgress() {

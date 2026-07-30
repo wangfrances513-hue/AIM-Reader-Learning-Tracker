@@ -6,6 +6,7 @@
   const DEFAULT_PITCH = 1;
   const DEFAULT_VOLUME = 1;
   const DEFAULT_VOICE_WAIT_MS = 1200;
+  const DEFAULT_DUPLICATE_GUARD_MS = 700;
   const NOVELTY_VOICE_NAMES = new Set([
     "albert",
     "bad news",
@@ -14,11 +15,19 @@
     "boing",
     "bubbles",
     "cellos",
+    "eddy",
+    "flo",
     "fred",
     "good news",
+    "grandma",
+    "grandpa",
     "jester",
     "junior",
     "organ",
+    "reed",
+    "rocko",
+    "sandy",
+    "shelley",
     "superstar",
     "trinoids",
     "whisper",
@@ -34,6 +43,13 @@
     return String(value || "").trim().replace(/_/g, "-").toLowerCase();
   }
 
+  function isNoveltyVoiceName(value) {
+    const normalizedName = normalizeVoiceName(value);
+    return [...NOVELTY_VOICE_NAMES].some(name =>
+      normalizedName === name || normalizedName.startsWith(`${name} (`)
+    );
+  }
+
   function isLanguage(voice, language) {
     return normalizeLanguage(voice?.lang).startsWith(normalizeLanguage(language));
   }
@@ -42,7 +58,7 @@
     return Boolean(
       voice &&
       normalizeLanguage(voice.lang).startsWith("en") &&
-      !NOVELTY_VOICE_NAMES.has(normalizeVoiceName(voice.name))
+      !isNoveltyVoiceName(voice.name)
     );
   }
 
@@ -67,11 +83,16 @@
   function resolvePreferredEnglishVoice(voices) {
     const normalEnglishVoices = (Array.isArray(voices) ? voices : [])
       .filter(isNormalEnglishVoice);
+    const localEnglishVoices = normalEnglishVoices.filter(voice => voice.localService === true);
 
     if (!normalEnglishVoices.length) return null;
 
-    return exactVoice(normalEnglishVoices, "Google US English", "en-US") ||
+    return exactVoice(localEnglishVoices, "Samantha", "en-US") ||
       exactVoice(normalEnglishVoices, "Samantha", "en-US") ||
+      sortedMatches(localEnglishVoices, voice => isLanguage(voice, "en-US"))[0] ||
+      exactVoice(localEnglishVoices, "Daniel", "en-GB") ||
+      sortedMatches(localEnglishVoices, voice => isLanguage(voice, "en-GB"))[0] ||
+      exactVoice(normalEnglishVoices, "Google US English", "en-US") ||
       exactVoice(normalEnglishVoices, "Google UK English Female", "en-GB") ||
       sortedMatches(
         normalEnglishVoices,
@@ -88,24 +109,37 @@
     return Number.isFinite(number) ? Math.min(5000, Math.max(0, number)) : DEFAULT_VOICE_WAIT_MS;
   }
 
+  function boundedDuplicateGuardMs(value) {
+    const number = Number(value);
+    return Number.isFinite(number)
+      ? Math.min(2000, Math.max(0, number))
+      : DEFAULT_DUPLICATE_GUARD_MS;
+  }
+
   function createSpeechController(options = {}) {
     const synthesis = options.synthesis || global.speechSynthesis;
     const Utterance = options.Utterance || global.SpeechSynthesisUtterance;
     const voiceWaitMs = boundedWaitMs(options.voiceWaitMs);
+    const duplicateGuardMs = boundedDuplicateGuardMs(options.duplicateGuardMs);
+    const now = options.nowFn || Date.now;
     const setTimer = options.setTimeoutFn || global.setTimeout?.bind(global);
     const clearTimer = options.clearTimeoutFn || global.clearTimeout?.bind(global);
 
     let latestRequestId = 0;
     let activeExtensionUtterance = null;
     let pendingVoiceWait = null;
+    let lastSubmittedText = "";
+    let lastSubmittedAt = Number.NEGATIVE_INFINITY;
     let lastDiagnostics = Object.freeze({
       requestId: 0,
       selectedVoiceName: "",
       selectedLanguage: DEFAULT_LANGUAGE,
+      selectedVoiceLocalService: false,
       rate: DEFAULT_RATE,
       pitch: DEFAULT_PITCH,
       volume: DEFAULT_VOLUME,
-      fallbackReason: "not-started"
+      fallbackReason: "not-started",
+      duplicateSuppressed: false
     });
 
     function availableVoices() {
@@ -194,6 +228,8 @@
     function cancelOwnedSpeech() {
       latestRequestId += 1;
       abortPendingVoiceWait();
+      lastSubmittedText = "";
+      lastSubmittedAt = Number.NEGATIVE_INFINITY;
       return cancelActiveOwnedUtterance();
     }
 
@@ -201,6 +237,21 @@
       const text = String(value || "").trim().slice(0, 500);
       if (!text || !synthesis || typeof synthesis.speak !== "function" || typeof Utterance !== "function") {
         return false;
+      }
+
+      const requestTime = Number(now());
+      if (
+        duplicateGuardMs > 0 &&
+        text === lastSubmittedText &&
+        Number.isFinite(requestTime) &&
+        requestTime - lastSubmittedAt < duplicateGuardMs
+      ) {
+        lastDiagnostics = Object.freeze({
+          ...lastDiagnostics,
+          fallbackReason: "duplicate-request-suppressed",
+          duplicateSuppressed: true
+        });
+        return true;
       }
 
       const requestId = ++latestRequestId;
@@ -223,10 +274,14 @@
         requestId,
         selectedVoiceName: selectedVoice?.name || "",
         selectedLanguage: utterance.lang,
+        selectedVoiceLocalService: Boolean(selectedVoice?.localService),
         rate: utterance.rate,
         pitch: utterance.pitch,
         volume: utterance.volume,
-        fallbackReason: selectedVoice ? "selected-natural-english-voice" : "browser-default-final-fallback"
+        fallbackReason: selectedVoice
+          ? (selectedVoice.localService ? "selected-local-english-voice" : "selected-nonlocal-english-voice")
+          : "browser-default-final-fallback",
+        duplicateSuppressed: false
       });
 
       const releaseOwnership = () => {
@@ -238,6 +293,8 @@
 
       try {
         synthesis.speak(utterance);
+        lastSubmittedText = text;
+        lastSubmittedAt = Number.isFinite(requestTime) ? requestTime : Number(now());
         return true;
       } catch {
         releaseOwnership();
