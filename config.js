@@ -11,6 +11,21 @@ var AIMREAD_CONFIG = {
     minArticleChars: 300,
     activityIdleTimeoutMs: 90000
   },
+  speech: {
+    language: "en-US",
+    rate: 0.86,
+    pitch: 0.95,
+    volume: 1,
+    voiceWaitMs: 1200,
+    preferredEnglishVoices: [
+      "Samantha",
+      "Microsoft Guy Online (Natural) - English (United States)",
+      "Microsoft Christopher Online (Natural) - English (United States)",
+      "Microsoft Aria Online (Natural) - English (United States)",
+      "Microsoft Jenny Online (Natural) - English (United States)",
+      "Google US English"
+    ]
+  },
   reviewStages: [
     { id: "D0", label: "D0 Tonight", offsetDays: 0, hour: 21, minute: 0 },
     { id: "D1", label: "D1 Tomorrow", offsetDays: 1, hour: 9, minute: 0 },

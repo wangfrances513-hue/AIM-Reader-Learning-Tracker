@@ -34,6 +34,7 @@
       ],
       "js": [
         "config.js",
+        "speech.js",
         "storage.js",
         "reading-activity.js",
         "content.js"

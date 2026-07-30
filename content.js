@@ -1624,11 +1624,7 @@
     state.reviewSidecarRevealedTaskId = "";
     sidecar.hidden = true;
     sidecar.classList.remove("aimread-review-sidecar-open", "aimread-review-sidecar-overlay");
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // Pronunciation cleanup is best-effort only.
-    }
+    globalThis.AimReadSpeech?.cancel();
     const trigger = state.reviewSidecarTrigger?.isConnected
       ? state.reviewSidecarTrigger
       : document.querySelector('[data-action="open-review-sidecar"]');
@@ -4110,11 +4106,7 @@
   }
 
   function speak(text) {
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(trimText(text, 500));
-    utterance.lang = "en-US";
-    utterance.rate = 0.92;
-    window.speechSynthesis.speak(utterance);
+    void globalThis.AimReadSpeech?.speak(trimText(text, 500), { language: "en-US" });
   }
 
   function updateProgress() {

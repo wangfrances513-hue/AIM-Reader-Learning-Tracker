@@ -1496,11 +1496,7 @@ function displaySourceTitle(item = {}) {
 function speakText(text) {
   const clean = AimReadStore.normalizeText(text || "");
   if (!clean) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(clean.slice(0, 500));
-  utterance.lang = "en-US";
-  utterance.rate = 0.92;
-  window.speechSynthesis.speak(utterance);
+  void globalThis.AimReadSpeech?.speak(clean, { language: "en-US", maxLength: 500 });
 }
 
 async function getActiveTab() {
