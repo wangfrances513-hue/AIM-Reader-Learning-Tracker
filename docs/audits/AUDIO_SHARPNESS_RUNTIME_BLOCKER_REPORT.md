@@ -1,5 +1,12 @@
 # Audio Sharpness Runtime Blocker Report
 
+> Historical status notice: this report accurately records the earlier
+> evidence blocker. It was superseded on 2026-07-30 only for a narrow,
+> fresh-from-`origin/main` popup Speak patch after new macOS/Chrome runtime
+> evidence was supplied. See the current
+> [implementation gate](../decisions/AUDIO_SHARPNESS_IMPLEMENTATION_GATE.md).
+> Candidate `eae49ab` remains unvalidated and prohibited from merge.
+
 - Date: 2026-07-30
 - Document type: diagnostic status and implementation gate
 - Current status: `BLOCKED — RUNTIME EVIDENCE INSUFFICIENT`
