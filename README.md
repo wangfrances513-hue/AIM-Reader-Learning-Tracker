@@ -118,6 +118,14 @@ backward-compatible changes and test them against supported browser behavior.
 Future problems and proposals may be reported through GitHub Issues after an
 issue tracker is available.
 
+## Audio Diagnostic Documentation
+
+- [Pre-implementation audit](docs/audits/AUDIO_SHARPNESS_PRE_IMPLEMENTATION_AUDIT.md)
+- [Runtime blocker report](docs/audits/AUDIO_SHARPNESS_RUNTIME_BLOCKER_REPORT.md)
+- [Windows/Chrome runtime protocol](docs/testing/AUDIO_SHARPNESS_WINDOWS_CHROME_RUNTIME_PROTOCOL.md)
+- [Runtime evidence template](docs/testing/AUDIO_SHARPNESS_RUNTIME_EVIDENCE_TEMPLATE.md)
+- [Implementation authorization gate](docs/decisions/AUDIO_SHARPNESS_IMPLEMENTATION_GATE.md)
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
