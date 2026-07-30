@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Aim Read Vocabulary Tracker</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="title-row">
+          <div class="brand-lockup">
+            <span class="brand-mark" aria-hidden="true">A</span>
+            <div><h1>Aim Reader</h1><span>Learning Tracker</span></div>
+          </div>
+          <span class="tester-badge">Stable</span>
+        </div>
+        <p id="summary">Loading...</p>
+      </header>
+      <nav class="tabs" aria-label="Tracker sections">
+        <button type="button" data-tab="today" data-aimread-bilingual="Today">Today</button>
+        <button type="button" data-tab="review" data-aimread-bilingual="Review">Review</button>
+        <button type="button" data-tab="history" data-aimread-bilingual="History">History</button>
+        <button type="button" data-tab="word" data-aimread-bilingual="Manual Add">Manual Add</button>
+        <button type="button" data-tab="friends" data-aimread-bilingual="Friends">Friends</button>
+        <button type="button" data-tab="advanced" data-aimread-bilingual="Advanced">Advanced</button>
+      </nav>
+
+      <section class="tab-panel" data-panel="today">
+        <div class="stats concept-stats">
+          <div><span>Today exposure</span><strong id="today-reading-count">0</strong></div>
+          <div><span>Due reviews</span><strong id="today-due-count">0</strong></div>
+          <div><span>Saved cards</span><strong id="today-saved-card-count">0</strong></div>
+        </div>
+        <div class="quick-actions" aria-label="Tracker shortcuts">
+          <button type="button" data-tab="review" data-aimread-bilingual="Review Queue">Review Queue</button>
+          <button type="button" data-tab="word" data-aimread-bilingual="Manual Add">Manual Add</button>
+          <button type="button" data-tab="history" data-aimread-bilingual="Reading History">Reading History</button>
+        </div>
+        <div class="stats secondary-stats">
+          <div><strong id="today-word-count">0 / 20</strong><span>words</span></div>
+          <div><strong id="today-unique-exposure-count">0 / 0</strong><span>unique / exposure</span></div>
+          <div><strong id="today-friends-count">0 / 2</strong><span>Friends rounds</span></div>
+          <div><strong id="today-review-count">0 / 0</strong><span>reviews</span></div>
+          <div><strong id="today-overdue-count">0</strong><span>overdue</span></div>
+          <div><strong id="today-completed-review-count">0</strong><span>completed reviews</span></div>
+        </div>
+        <h2>Today Saved Words</h2>
+        <ul id="today-words"></ul>
+      </section>
+
+      <section class="tab-panel" data-panel="word" hidden>
+        <h2>Word Capture</h2>
+        <button id="capture-current-word" class="primary" type="button" data-aimread-bilingual="Capture Current Word">Capture Current Word</button>
+        <p id="capture-status" role="status">Capture a word first.</p>
+        <p id="capture-limit" class="limit-text"></p>
+        <div class="preview">
+          <div><span>Word / Expression</span><strong id="preview-word">-</strong></div>
+          <div><span>Sentence</span><p id="preview-sentence">-</p></div>
+          <div><span>Source Title</span><p id="preview-title">-</p></div>
+          <div><span>Source URL</span><p id="preview-url">-</p></div>
+        </div>
+        <details open>
+          <summary data-aimread-bilingual="Expression Card">Expression Card</summary>
+          <div class="form-grid">
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Memory level" data-aimread-bilingual-suffix=":">Memory level:</span>
+              <select id="memory-level" aria-label="Memory level / 记忆等级">
+                <option value="B">B - Recognition Word</option>
+                <option value="A">A - Output Expression</option>
+                <option value="C">C - Archive Only</option>
+              </select>
+            </label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Optional hint" data-aimread-bilingual-suffix=":">Optional hint:</span><input id="card-hint" type="text" aria-label="Optional hint / 可选提示"></label>
+          </div>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Use case" data-aimread-bilingual-suffix=":">Use case:</span><textarea id="card-use-case" rows="2" aria-label="Use case / 使用场景"></textarea></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Original sentence" data-aimread-bilingual-suffix=":">Original sentence:</span><textarea id="card-original-sentence" rows="2" aria-label="Original sentence / 原句"></textarea></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="My sentence" data-aimread-bilingual-suffix=":">My sentence:</span><textarea id="card-my-sentence" rows="2" aria-label="My sentence / 我的例句"></textarea></label>
+        </details>
+        <div class="action-row">
+          <button id="capture-save" type="button" data-aimread-bilingual="Save" disabled>Save</button>
+          <button id="capture-speak" type="button" data-aimread-bilingual="Speak" disabled>Speak</button>
+          <button id="capture-save-speak" type="button" data-aimread-bilingual="Save + Speak" disabled>Save + Speak</button>
+        </div>
+        <button id="enable-word-picker" type="button" data-aimread-bilingual="Enable Word Picker">Enable Word Picker</button>
+        <details>
+          <summary data-aimread-bilingual="Manual Add">Manual Add</summary>
+          <p class="helper-text">Use Manual Add when page selection fails. A-level expressions require Use case and My sentence.</p>
+          <form id="manual-form">
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Word or phrase" data-aimread-bilingual-suffix=":">Word or phrase:</span><input id="manual-word" type="text" autocomplete="off" aria-label="Word or phrase / 单词或短语"></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Memory level" data-aimread-bilingual-suffix=":">Memory level:</span>
+              <select id="manual-memory-level" aria-label="Memory level / 记忆等级">
+                <option value="B">B - Recognition Word</option>
+                <option value="A">A - Output Expression</option>
+                <option value="C">C - Archive Only</option>
+              </select>
+            </label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Original sentence" data-aimread-bilingual-suffix=":">Original sentence:</span><textarea id="manual-original-sentence" rows="2" aria-label="Original sentence / 原句"></textarea></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="My sentence" data-aimread-bilingual-suffix=":">My sentence:</span><textarea id="manual-my-sentence" rows="2" aria-label="My sentence / 我的例句"></textarea></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Use case" data-aimread-bilingual-suffix=":">Use case:</span><textarea id="manual-use-case" rows="2" aria-label="Use case / 使用场景"></textarea></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Note" data-aimread-bilingual-suffix=":">Note:</span><textarea id="manual-note" rows="2" aria-label="Note / 备注"></textarea></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Source title" data-aimread-bilingual-suffix=":">Source title:</span><input id="manual-source-title" type="text" aria-label="Source title / 来源标题"></label>
+            <label class="aimread-bilingual-field"><span data-aimread-bilingual="Source URL" data-aimread-bilingual-suffix=":">Source URL:</span><input id="manual-source-url" type="url" aria-label="Source URL / 来源网址"></label>
+            <button type="submit" data-aimread-bilingual="Save Manual Word">Save Manual Word</button>
+          </form>
+        </details>
+      </section>
+
+      <section class="tab-panel" data-panel="review" hidden>
+        <div class="section-heading"><h2>Review Queue</h2><span id="review-queue-count">0</span></div>
+        <div class="stats review-stats">
+          <div><strong id="review-due-count">0</strong><span>Due Today</span></div>
+          <div><strong id="review-overdue-count">0</strong><span>Overdue</span></div>
+          <div><strong id="review-completed-count">0</strong><span>Completed Today</span></div>
+          <div><strong id="review-archived-count">0</strong><span>Archived</span></div>
+        </div>
+        <p id="review-status" role="status"></p>
+        <div id="review-list"></div>
+        <footer class="review-progress-footer">
+          <span id="review-cards-left">0 cards left</span>
+          <progress id="review-progress" max="1" value="0">0</progress>
+          <span id="review-progress-position">0 / 0</span>
+        </footer>
+      </section>
+
+      <section class="tab-panel" data-panel="history" hidden>
+        <h2>Reading History</h2>
+        <div id="reading-history-list" class="reading-history-list"></div>
+      </section>
+
+      <section class="tab-panel" data-panel="friends" hidden>
+        <h2>Friends</h2>
+        <div class="form-grid">
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Show" data-aimread-bilingual-suffix=":">Show:</span><input id="friends-show" value="Friends" aria-label="Show / 剧名"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Season" data-aimread-bilingual-suffix=":">Season:</span><input id="friends-season" type="number" min="1" step="1" value="1" aria-label="Season / 季"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Episode" data-aimread-bilingual-suffix=":">Episode:</span><input id="friends-episode" type="number" min="1" step="1" value="1" aria-label="Episode / 集"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Round" data-aimread-bilingual-suffix=":">Round:</span><input id="friends-round" type="number" min="1" step="1" value="1" aria-label="Round / 轮次"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Mode" data-aimread-bilingual-suffix=":">Mode:</span><select id="friends-mode" aria-label="Mode / 字幕模式"></select></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Date" data-aimread-bilingual-suffix=":">Date:</span><input id="friends-date" type="date" aria-label="Date / 日期"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Time" data-aimread-bilingual-suffix=":">Time:</span><input id="friends-time" type="time" step="60" aria-label="Time / 时间"></label>
+          <label class="aimread-bilingual-field"><span data-aimread-bilingual="Duration minutes" data-aimread-bilingual-suffix=":">Duration minutes:</span><input id="friends-duration" type="number" min="0" value="25" aria-label="Duration minutes / 学习时长（分钟）"></label>
+        </div>
+        <label class="aimread-bilingual-field"><span data-aimread-bilingual="Notes" data-aimread-bilingual-suffix=":">Notes:</span><textarea id="friends-notes" rows="3" aria-label="Notes / 备注"></textarea></label>
+        <div class="action-row two">
+          <button id="friends-save-next" class="primary" type="button" data-aimread-bilingual="Save &amp; Next Round">Save &amp; Next Round</button>
+          <button id="friends-save-only" type="button" data-aimread-bilingual="Save Friends Round">Save Friends Round</button>
+        </div>
+        <p id="friends-status" role="status"></p>
+        <div id="friends-progress" aria-live="polite"></div>
+      </section>
+
+      <section class="tab-panel" data-panel="advanced" hidden>
+        <h2>Advanced</h2>
+        <p id="extension-version" class="version-text">Version: V1.3.6.2 Stable</p>
+        <label class="switch aimread-bilingual-field"><input id="setting-focus" type="checkbox" aria-label="Focus Reading Mode / 专注阅读模式"><span data-aimread-bilingual="Focus Reading Mode">Focus Reading Mode</span><small>May affect text capture on some pages.</small></label>
+        <label class="switch aimread-bilingual-field"><input id="setting-recall" type="checkbox" aria-label="Recall Mode / 回忆模式"><span data-aimread-bilingual="Recall Mode">Recall Mode</span><small>No webpage text marking in V1.2.</small></label>
+        <p id="debug-mode"></p>
+        <div class="action-row two">
+          <button id="export-json" type="button" data-aimread-bilingual="Export JSON">Export JSON</button>
+          <button id="export-csv" type="button" data-aimread-bilingual="Export CSV">Export CSV</button>
+        </div>
+        <div class="action-row two">
+          <button id="backup-today" type="button" data-aimread-bilingual="Backup Today">Backup Today</button>
+          <button id="clear-test-data" type="button" data-aimread-bilingual="Clear Test Data">Clear Test Data</button>
+        </div>
+        <div class="diagnostics-card">
+          <h3>Local integrity diagnostics</h3>
+          <div class="action-row two">
+            <button id="run-diagnostics" type="button" data-aimread-bilingual="Run Diagnostics">Run Diagnostics</button>
+            <button id="download-diagnostics" class="aimread-bilingual-control--compact" type="button" data-aimread-bilingual="Download Diagnostic JSON" disabled>Download Diagnostic JSON</button>
+          </div>
+          <p id="diagnostics-status" class="diagnostics-status" role="status">Not run</p>
+          <dl id="diagnostics-summary" class="diagnostics-summary" hidden>
+            <div><dt>Main revision</dt><dd id="diagnostics-revision">0</dd></div>
+            <div><dt>Recovery</dt><dd id="diagnostics-recovery">idle</dd></div>
+            <div><dt>Storage size</dt><dd id="diagnostics-size">0 B</dd></div>
+            <div><dt>Issue count</dt><dd id="diagnostics-issues">0</dd></div>
+            <div class="diagnostics-counts"><dt>Collections</dt><dd id="diagnostics-collections">Not run</dd></div>
+          </dl>
+        </div>
+        <p class="planned">Import JSON is not enabled yet. Export backup first before future import support.</p>
+        <p id="advanced-status" role="status"></p>
+      </section>
+    </main>
+    <script src="config.js"></script>
+    <script src="storage.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -1,0 +1,31 @@
+var AIMREAD_CONFIG = {
+  appName: "Aim Reader Learning Tracker",
+  siteLabel: "aim-read.top",
+  storageKey: "aimReaderLearningDataV2",
+  defaultProfileId: "local_default",
+  debug: false,
+  reading: {
+    wordsPerMinute: 180,
+    minArticleChars: 300,
+    activityIdleTimeoutMs: 90000
+  },
+  reviewStages: [
+    { id: "D0", label: "D0 Tonight", offsetDays: 0, hour: 21, minute: 0 },
+    { id: "D1", label: "D1 Tomorrow", offsetDays: 1, hour: 9, minute: 0 },
+    { id: "D3", label: "D3", offsetDays: 3, hour: 9, minute: 0 },
+    { id: "D7", label: "D7", offsetDays: 7, hour: 9, minute: 0 },
+    { id: "D14", label: "D14", offsetDays: 14, hour: 9, minute: 0 }
+  ],
+  friends: {
+    showName: "Friends",
+    modes: ["CN_SUB", "EN_SUB", "NO_SUB", "SPEED_REVIEW"],
+    speeds: ["1.0x", "1.25x", "1.5x", "2.0x"]
+  },
+  reminders: {
+    enabled: true,
+    checkEveryMinutes: 60,
+    repeatDueReminderMinutes: 180
+  }
+};
+
+globalThis.AIMREAD_CONFIG = AIMREAD_CONFIG;

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Aim Reader Review Queue</title>
+    <link rel="stylesheet" href="review.css">
+  </head>
+  <body class="aimread-review-page">
+    <header class="review-page-header">
+      <div class="review-brand">
+        <span class="review-brand-mark" aria-hidden="true">A</span>
+        <div><small>Aim Reader</small><strong>Review Queue</strong></div>
+      </div>
+      <button id="close" class="icon-button" type="button" aria-label="Close review window">&times;</button>
+    </header>
+
+    <main>
+      <p id="status" class="review-status" role="status" aria-live="polite">Loading review queue&hellip;</p>
+      <section id="empty" class="review-empty" aria-label="Review status" hidden>
+        <h2>Review complete</h2>
+        <p>No review cards are due.</p>
+      </section>
+
+      <article id="card" class="review-card" aria-label="Current review card" hidden>
+        <div class="review-word-row">
+          <h1 id="word"></h1>
+          <div class="review-word-tools">
+            <button id="speak" class="icon-button" type="button" aria-label="Play pronunciation">&#128266;</button>
+            <button id="details-toggle" class="icon-button" type="button" aria-label="Show card details" aria-expanded="false" aria-controls="details">&hellip;</button>
+          </div>
+        </div>
+
+        <section id="details" class="review-details" aria-label="Card details" hidden tabindex="-1">
+          <dl id="detail-list"></dl>
+        </section>
+        <div id="stage-row" class="review-stage-row" role="status" aria-label="Review schedule"></div>
+
+        <div class="review-actions" aria-label="Review result">
+          <button id="again" type="button" data-review-action="again" disabled>Again</button>
+          <button id="hard" type="button" data-review-action="hard" disabled>Hard</button>
+          <button id="good" type="button" data-review-action="good" disabled>Good</button>
+        </div>
+      </article>
+    </main>
+
+    <footer class="review-footer">
+      <div class="review-progress-labels">
+        <span id="cards-left">0 cards left</span>
+        <span id="position">0 / 0</span>
+      </div>
+      <progress id="progress" max="1" value="0" aria-label="Review progress">0</progress>
+    </footer>
+
+    <script src="config.js"></script>
+    <script src="storage.js"></script>
+    <script src="review.js"></script>
+  </body>
+</html>

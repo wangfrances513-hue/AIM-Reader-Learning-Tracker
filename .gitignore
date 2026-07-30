@@ -1,0 +1,39 @@
+# Browser profiles and extension state
+Default/
+Profile */
+Preferences
+Secure Preferences
+Local Storage/
+IndexedDB/
+Extension State/
+Local Extension Settings/
+Sync Extension Settings/
+
+# Credentials and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Development dependencies and caches
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Private audits, historical packages, and captured evidence
+audit/
+screenshots/
+*.zip
+*backup*/
+*candidate*/
+*stable*/
+*freeze*/
+aim-reader-daily-feed-*.html
+
+# Operating-system metadata
+Thumbs.db
+Desktop.ini
+.DS_Store
