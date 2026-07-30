@@ -2,6 +2,8 @@ const CONFIG = globalThis.AIMREAD_CONFIG || {};
 const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.2";
 const POPUP_DISPLAY_VERSION = CONFIG.pluginVersion || "1.3.6.2";
 const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`;
+let speechModulePromise = null;
+let popupSpeechRequestId = 0;
 const DAILY_GOALS = { words: 20, friendsRounds: 2, readingWords: 5000 };
 const REVIEW_STAGES = [
   { id: "D0", offsetDays: 0, hour: 21, minute: 0 },
@@ -113,9 +115,15 @@ if (globalThis.__AIMREAD_POPUP_TEST_MODE__) {
     renderFriendsProgress,
     saveFriendsRound,
     resetFriendsLocalDateTime,
-    friendsCsvRows
+    friendsCsvRows,
+    speakText,
+    cancelPopupOwnedSpeech,
+    registerPopupSpeechLifecycle,
+    setSpeechModulePromiseForTest,
+    resetPopupSpeechTestState
   };
 } else {
+  registerPopupSpeechLifecycle(window);
   hydratePopupBilingualLabels();
   void initializePopupTheme();
   init();
@@ -1496,11 +1504,59 @@ function displaySourceTitle(item = {}) {
 function speakText(text) {
   const clean = AimReadStore.normalizeText(text || "");
   if (!clean) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(clean.slice(0, 500));
-  utterance.lang = "en-US";
-  utterance.rate = 0.92;
-  window.speechSynthesis.speak(utterance);
+  const requestId = ++popupSpeechRequestId;
+  void loadSpeechModule()
+    .then(speech => {
+      if (requestId !== popupSpeechRequestId) return false;
+      return speech.speak(clean);
+    })
+    .then(started => {
+      if (started === false && requestId === popupSpeechRequestId) {
+        setCaptureStatus("Pronunciation is unavailable in this browser.");
+      }
+    })
+    .catch(() => {
+      if (requestId === popupSpeechRequestId) {
+        setCaptureStatus("Pronunciation is unavailable in this browser.");
+      }
+    });
+}
+
+function loadSpeechModule() {
+  if (speechModulePromise) return speechModulePromise;
+  speechModulePromise = import(chrome.runtime.getURL("speech.js"))
+    .then(() => {
+      if (typeof globalThis.AimReadSpeech?.speak !== "function") {
+        throw new Error("Speech module did not initialize.");
+      }
+      return globalThis.AimReadSpeech;
+    })
+    .catch(error => {
+      speechModulePromise = null;
+      throw error;
+    });
+  return speechModulePromise;
+}
+
+function cancelPopupOwnedSpeech() {
+  popupSpeechRequestId += 1;
+  if (!speechModulePromise) return;
+  void speechModulePromise
+    .then(speech => speech.cancelOwnedSpeech())
+    .catch(() => undefined);
+}
+
+function registerPopupSpeechLifecycle(target) {
+  target.addEventListener("pagehide", cancelPopupOwnedSpeech, { once: true });
+}
+
+function setSpeechModulePromiseForTest(promise) {
+  speechModulePromise = promise;
+}
+
+function resetPopupSpeechTestState() {
+  speechModulePromise = null;
+  popupSpeechRequestId = 0;
 }
 
 async function getActiveTab() {
