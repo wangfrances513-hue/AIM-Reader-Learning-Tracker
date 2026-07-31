@@ -4,6 +4,10 @@
   const STORE = globalThis.AimReadStore;
   const CONFIG = globalThis.AIMREAD_CONFIG || {};
   const TEST_MODE = globalThis.__AIMREAD_REVIEW_TEST_MODE__ === true;
+  const NO_SAFE_LOCAL_VOICE_REASON = "no-trusted-local-english-voice";
+  const SAFE_LOCAL_VOICE_MESSAGE = "No safe local English voice is available. Install or download an English system voice, then reload Chrome. / 未找到安全的本地英语语音。请先安装或下载系统英语语音，然后重新加载 Chrome。";
+  const GENERIC_SPEECH_UNAVAILABLE_MESSAGE = "Pronunciation is unavailable in this browser.";
+  const UNSUPPORTED_LANGUAGE_MESSAGE = "Pronunciation is unavailable for this language. / 当前语言暂不支持安全朗读。";
   const GENERIC_SOURCE_TITLES = new Set([
     "aim reader",
     "aim reader article",
@@ -278,6 +282,12 @@
     elements.status.dataset.tone = tone;
   }
 
+  function setStatusElementForTest(element) {
+    if (!TEST_MODE) return false;
+    elements.status = element || null;
+    return true;
+  }
+
   function setActionDisabled(disabled) {
     [elements.again, elements.hard, elements.good].forEach((button) => {
       if (button) button.disabled = disabled;
@@ -390,36 +400,46 @@
     return globalThis.AimReadSpeech?.cancelOwnedSpeech?.() || false;
   }
 
+  function isSupportedEnglishSpeechLabel(value) {
+    const text = normalizeText(value);
+    const letters = text.match(/\p{Letter}/gu) || [];
+    return letters.length > 0 && letters.every(letter => /\p{Script=Latin}/u.test(letter));
+  }
+
+  function speechFailureMessage(controller) {
+    try {
+      if (controller?.getDiagnostics?.().blockedReason === NO_SAFE_LOCAL_VOICE_REASON) {
+        return SAFE_LOCAL_VOICE_MESSAGE;
+      }
+    } catch {
+      // Diagnostics are optional; retain the generic failure message.
+    }
+    return GENERIC_SPEECH_UNAVAILABLE_MESSAGE;
+  }
+
   async function speakCurrent() {
     const entry = currentEntry();
     const label = entry && entry.label;
     if (!label) {
-      setStatus("Pronunciation is unavailable in this browser.", "error");
+      setStatus(GENERIC_SPEECH_UNAVAILABLE_MESSAGE, "error");
       return false;
     }
 
-    if (!/^[\x00-\x7F]+$/.test(label)) {
-      if (!("speechSynthesis" in globalThis) || typeof SpeechSynthesisUtterance !== "function") {
-        setStatus("Pronunciation is unavailable in this browser.", "error");
-        return false;
-      }
-      speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(label);
-      utterance.lang = "zh-CN";
-      speechSynthesis.speak(utterance);
-      return true;
+    if (!isSupportedEnglishSpeechLabel(label)) {
+      setStatus(UNSUPPORTED_LANGUAGE_MESSAGE, "error");
+      return false;
     }
 
     if (typeof globalThis.AimReadSpeech?.speak !== "function") {
-      setStatus("Pronunciation is unavailable in this browser.", "error");
+      setStatus(GENERIC_SPEECH_UNAVAILABLE_MESSAGE, "error");
       return false;
     }
     try {
       const started = await globalThis.AimReadSpeech.speak(label);
-      if (!started) setStatus("Pronunciation is unavailable in this browser.", "error");
+      if (!started) setStatus(speechFailureMessage(globalThis.AimReadSpeech), "error");
       return started;
     } catch {
-      setStatus("Pronunciation is unavailable in this browser.", "error");
+      setStatus(GENERIC_SPEECH_UNAVAILABLE_MESSAGE, "error");
       return false;
     }
   }
@@ -539,6 +559,9 @@
     resolveReviewTheme,
     speakCurrent,
     cancelReviewOwnedSpeech,
+    isSupportedEnglishSpeechLabel,
+    speechFailureMessage,
+    setStatusElementForTest,
   };
 
   globalThis.ReviewWorkspaceTestHooks = testHooks;

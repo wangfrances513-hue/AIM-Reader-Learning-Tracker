@@ -23,6 +23,9 @@
   const FRIENDS_SORT_MODES = ["latest", "earliest", "fewest"];
   const WORD_RE = /[A-Za-z][A-Za-z'-]*/g;
   const CONTENT_VERSION = CONFIG.versionName || "V1.3.6.2 Stable";
+  const NO_SAFE_LOCAL_VOICE_REASON = "no-trusted-local-english-voice";
+  const SAFE_LOCAL_VOICE_MESSAGE = "No safe local English voice is available. Install or download an English system voice, then reload Chrome. / 未找到安全的本地英语语音。请先安装或下载系统英语语音，然后重新加载 Chrome。";
+  const GENERIC_SPEECH_UNAVAILABLE_MESSAGE = "Pronunciation is unavailable in this browser.";
   const BILINGUAL_LABELS = Object.freeze({
     "More details": "更多信息",
     "Today": "今日",
@@ -330,7 +333,8 @@
       boundedReviewSidecarProgress,
       handleRuntimeMessage,
       handleClick,
-      speak
+      speak,
+      speechFailureMessage
     };
   } else {
     init();
@@ -4111,17 +4115,28 @@
     const clean = trimText(text, 500);
     const controller = globalThis.AimReadSpeech;
     if (!clean || typeof controller?.speak !== "function") {
-      toast("Pronunciation is unavailable in this browser.");
+      toast(GENERIC_SPEECH_UNAVAILABLE_MESSAGE);
       return false;
     }
     try {
       const started = await controller.speak(clean);
-      if (!started) toast("Pronunciation is unavailable in this browser.");
+      if (!started) toast(speechFailureMessage(controller));
       return started;
     } catch {
-      toast("Pronunciation is unavailable in this browser.");
+      toast(GENERIC_SPEECH_UNAVAILABLE_MESSAGE);
       return false;
     }
+  }
+
+  function speechFailureMessage(controller) {
+    try {
+      if (controller?.getDiagnostics?.().blockedReason === NO_SAFE_LOCAL_VOICE_REASON) {
+        return SAFE_LOCAL_VOICE_MESSAGE;
+      }
+    } catch {
+      // Diagnostics are optional; retain the generic failure message.
+    }
+    return GENERIC_SPEECH_UNAVAILABLE_MESSAGE;
   }
 
   function updateProgress() {

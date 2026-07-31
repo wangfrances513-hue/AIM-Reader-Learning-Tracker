@@ -4,6 +4,9 @@ const POPUP_DISPLAY_VERSION = CONFIG.pluginVersion || "1.3.6.2";
 const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`;
 let speechModulePromise = null;
 let popupSpeechRequestId = 0;
+const NO_SAFE_LOCAL_VOICE_REASON = "no-trusted-local-english-voice";
+const SAFE_LOCAL_VOICE_MESSAGE = "No safe local English voice is available. Install or download an English system voice, then reload Chrome. / 未找到安全的本地英语语音。请先安装或下载系统英语语音，然后重新加载 Chrome。";
+const GENERIC_SPEECH_UNAVAILABLE_MESSAGE = "Pronunciation is unavailable in this browser.";
 const DAILY_GOALS = { words: 20, friendsRounds: 2, readingWords: 5000 };
 const REVIEW_STAGES = [
   { id: "D0", offsetDays: 0, hour: 21, minute: 0 },
@@ -117,6 +120,7 @@ if (globalThis.__AIMREAD_POPUP_TEST_MODE__) {
     resetFriendsLocalDateTime,
     friendsCsvRows,
     speakText,
+    speechFailureMessage,
     cancelPopupOwnedSpeech,
     registerPopupSpeechLifecycle,
     setSpeechModulePromiseForTest,
@@ -1506,20 +1510,31 @@ function speakText(text) {
   if (!clean) return;
   const requestId = ++popupSpeechRequestId;
   void loadSpeechModule()
-    .then(speech => {
-      if (requestId !== popupSpeechRequestId) return false;
-      return speech.speak(clean);
+    .then(async speech => {
+      if (requestId !== popupSpeechRequestId) return { speech, started: null };
+      return { speech, started: await speech.speak(clean) };
     })
-    .then(started => {
-      if (started === false && requestId === popupSpeechRequestId) {
-        setCaptureStatus("Pronunciation is unavailable in this browser.");
+    .then(result => {
+      if (result?.started === false && requestId === popupSpeechRequestId) {
+        setCaptureStatus(speechFailureMessage(result.speech));
       }
     })
     .catch(() => {
       if (requestId === popupSpeechRequestId) {
-        setCaptureStatus("Pronunciation is unavailable in this browser.");
+        setCaptureStatus(GENERIC_SPEECH_UNAVAILABLE_MESSAGE);
       }
     });
+}
+
+function speechFailureMessage(speech) {
+  try {
+    if (speech?.getDiagnostics?.().blockedReason === NO_SAFE_LOCAL_VOICE_REASON) {
+      return SAFE_LOCAL_VOICE_MESSAGE;
+    }
+  } catch {
+    // Diagnostics are optional; retain the generic failure message.
+  }
+  return GENERIC_SPEECH_UNAVAILABLE_MESSAGE;
 }
 
 function loadSpeechModule() {

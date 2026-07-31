@@ -11,6 +11,7 @@ function voice(name, lang, options = {}) {
   return {
     name,
     lang,
+    voiceURI: options.voiceURI || "",
     default: Boolean(options.default),
     localService: options.localService !== false
   };
@@ -77,7 +78,7 @@ class MockSynthesis {
 test("local Samantha wins regardless of voice-array order", () => {
   const candidates = [
     voice("Samantha", "en-US", { localService: true }),
-    voice("Google UK English Female", "en-GB"),
+    voice("Google UK English Female", "en-GB", { localService: false }),
     voice("Google US English", "en-US", { localService: false })
   ];
 
@@ -85,53 +86,103 @@ test("local Samantha wins regardless of voice-array order", () => {
   assert.equal(resolvePreferredEnglishVoice([...candidates].reverse()).name, "Samantha");
 });
 
-test("Samantha wins even when only its remote form is available", () => {
+test("remote Samantha is not eligible for automatic speech", () => {
   const selected = resolvePreferredEnglishVoice([
     voice("Google UK English Female", "en-GB", { localService: false }),
     voice("Samantha", "en-US", { localService: false }),
     voice("Alex", "en-US", { localService: false })
   ]);
-  assert.equal(selected.name, "Samantha");
+  assert.equal(selected, null);
 });
 
-test("Google UK English Female wins when the first two choices are absent", () => {
-  const selected = resolvePreferredEnglishVoice([
-    voice("Zulu English", "en-ZA", { localService: false }),
-    voice("Google UK English Female", "en-GB", { localService: false }),
-    voice("Alex", "en-US", { localService: false })
-  ]);
-  assert.equal(selected.name, "Google UK English Female");
-});
-
-test("a normal local en-US voice wins over nonlocal Google US English", () => {
-  const selected = resolvePreferredEnglishVoice([
+test("a normal Windows local en-US voice wins over nonlocal Google US English", () => {
+  const candidates = [
     voice("Google US English", "en-US", { localService: false }),
-    voice("Clear Local Voice", "en-US")
-  ]);
-  assert.equal(selected.name, "Clear Local Voice");
+    voice("Microsoft Zira Desktop", "en-US", { localService: true }),
+    voice("Microsoft David Desktop", "en-US", { localService: true })
+  ];
+  const selected = resolvePreferredEnglishVoice(candidates);
+  assert.equal(selected.name, "Microsoft David Desktop");
+  assert.equal(selected.localService, true);
+  assert.equal(resolvePreferredEnglishVoice([...candidates].reverse()).name, "Microsoft David Desktop");
 });
 
-test("fallback priority is Google en-US, normal en-US, en-GB, then other English", () => {
+test("voice URI breaks an otherwise identical local-voice tie deterministically", () => {
+  const candidates = [
+    voice("System English", "en-US", {
+      localService: true,
+      voiceURI: "com.example.voice.z"
+    }),
+    voice("System English", "en-US", {
+      localService: true,
+      voiceURI: "com.example.voice.a"
+    })
+  ];
+
+  assert.equal(resolvePreferredEnglishVoice(candidates).voiceURI, "com.example.voice.a");
+  assert.equal(resolvePreferredEnglishVoice([...candidates].reverse()).voiceURI, "com.example.voice.a");
+});
+
+test("local priority is en-US, Daniel, en-GB, then another local English voice", () => {
   assert.equal(resolvePreferredEnglishVoice([
     voice("Zulu English", "en-ZA", { localService: false }),
-    voice("Alex", "en-US", { localService: false }),
-    voice("Google English Alternate", "en-US", { localService: false })
-  ]).name, "Google English Alternate");
-
-  assert.equal(resolvePreferredEnglishVoice([
-    voice("Zulu English", "en-ZA"),
-    voice("Daniel", "en-GB"),
-    voice("Alex", "en-US")
+    voice("Daniel", "en-GB", { localService: true }),
+    voice("Alex", "en-US", { localService: true })
   ]).name, "Alex");
 
   assert.equal(resolvePreferredEnglishVoice([
-    voice("Zulu English", "en-ZA"),
-    voice("Daniel", "en-GB")
+    voice("Zulu English", "en-ZA", { localService: true }),
+    voice("Daniel", "en-GB", { localService: true })
   ]).name, "Daniel");
 
   assert.equal(resolvePreferredEnglishVoice([
-    voice("Zulu English", "en-ZA")
+    voice("Zulu English", "en-ZA", { localService: true })
   ]).name, "Zulu English");
+});
+
+test("a normal local en-GB voice is eligible when no local en-US voice exists", () => {
+  const selected = resolvePreferredEnglishVoice([
+    voice("Google US English", "en-US", { localService: false }),
+    voice("Microsoft Hazel Desktop", "en-GB", { localService: true })
+  ]);
+  assert.equal(selected.name, "Microsoft Hazel Desktop");
+  assert.equal(selected.localService, true);
+});
+
+test("remote-only English voice lists return null", () => {
+  const remoteLists = [
+    [voice("Google US English", "en-US", { localService: false })],
+    [voice("Google UK English Female", "en-GB", { localService: false })],
+    [voice("Samantha", "en-US", { localService: false })],
+    [voice("Cloud English Voice", "en-US", { localService: false })],
+    [voice("Browser Default", "en-US", { localService: false, default: true })]
+  ];
+
+  for (const voices of remoteLists) {
+    assert.equal(resolvePreferredEnglishVoice(voices), null);
+  }
+});
+
+test("missing or non-boolean localService trust markers fail closed", async () => {
+  const cases = [
+    { name: "Unknown English", lang: "en-US" },
+    { name: "String Local English", lang: "en-US", localService: "true" }
+  ];
+
+  for (const candidate of cases) {
+    MockUtterance.created = 0;
+    assert.equal(resolvePreferredEnglishVoice([candidate]), null);
+    const synthesis = new MockSynthesis([candidate]);
+    const controller = createSpeechController({
+      synthesis,
+      Utterance: MockUtterance,
+      voiceWaitMs: 0
+    });
+
+    assert.equal(await controller.speak("education"), false);
+    assert.equal(MockUtterance.created, 0);
+    assert.equal(synthesis.spoken.length, 0);
+  }
 });
 
 test("novelty voices are excluded and a novelty-only list returns null", () => {
@@ -165,7 +216,7 @@ test("a stale pending request never creates or speaks an utterance", async () =>
 
   const first = controller.speak("first");
   const second = controller.speak("second");
-  synthesis.voices = [voice("Google US English", "en-US")];
+  synthesis.voices = [voice("Samantha", "en-US")];
   synthesis.emit("voiceschanged");
 
   assert.deepEqual(await Promise.all([first, second]), [false, true]);
@@ -176,7 +227,7 @@ test("a stale pending request never creates or speaks an utterance", async () =>
   assert.equal(synthesis.listenerCount("voiceschanged"), 0);
 });
 
-test("an empty voiceschanged event keeps waiting for a later populated event", async () => {
+test("empty and remote-only voice events keep waiting for a trusted local voice", async () => {
   MockUtterance.created = 0;
   const synthesis = new MockSynthesis([]);
   const controller = createSpeechController({
@@ -190,16 +241,22 @@ test("an empty voiceschanged event keeps waiting for a later populated event", a
   assert.equal(synthesis.spoken.length, 0);
   assert.equal(synthesis.listenerCount("voiceschanged"), 1);
 
-  synthesis.voices = [voice("Google US English", "en-US")];
+  synthesis.voices = [voice("Google US English", "en-US", { localService: false })];
+  synthesis.emit("voiceschanged");
+  assert.equal(synthesis.spoken.length, 0);
+  assert.equal(synthesis.listenerCount("voiceschanged"), 1);
+
+  synthesis.voices = [voice("Samantha", "en-US", { localService: true })];
   synthesis.emit("voiceschanged");
 
   assert.equal(await pending, true);
   assert.equal(synthesis.spoken.length, 1);
-  assert.equal(synthesis.spoken[0].voice.name, "Google US English");
+  assert.equal(synthesis.spoken[0].voice.name, "Samantha");
+  assert.equal(synthesis.spoken[0].voice.localService, true);
   assert.equal(synthesis.listenerCount("voiceschanged"), 0);
 });
 
-test("an empty voice list uses a bounded final fallback and removes its listener", async () => {
+test("an empty voice list fails closed and removes its listener", async () => {
   MockUtterance.created = 0;
   const synthesis = new MockSynthesis([]);
   const controller = createSpeechController({
@@ -208,13 +265,58 @@ test("an empty voice list uses a bounded final fallback and removes its listener
     voiceWaitMs: 5
   });
 
-  assert.equal(await controller.speak("fallback"), true);
-  assert.equal(MockUtterance.created, 1);
-  assert.equal(synthesis.spoken.length, 1);
-  assert.equal(synthesis.spoken[0].voice, null);
-  assert.equal(synthesis.spoken[0].lang, "en-US");
+  assert.equal(await controller.speak("fallback"), false);
+  assert.equal(MockUtterance.created, 0);
+  assert.equal(synthesis.spoken.length, 0);
   assert.equal(synthesis.listenerCount("voiceschanged"), 0);
-  assert.equal(controller.getDiagnostics().fallbackReason, "browser-default-final-fallback");
+  assert.equal(controller.getDiagnostics().fallbackReason, "no-trusted-local-english-voice");
+  assert.equal(controller.getDiagnostics().blocked, true);
+  assert.equal(controller.getDiagnostics().blockedReason, "no-trusted-local-english-voice");
+});
+
+test("a remote-only list times out closed and removes its listener", async () => {
+  MockUtterance.created = 0;
+  const synthesis = new MockSynthesis([
+    voice("Google US English", "en-US", { localService: false })
+  ]);
+  const controller = createSpeechController({
+    synthesis,
+    Utterance: MockUtterance,
+    voiceWaitMs: 5
+  });
+
+  assert.equal(await controller.speak("education"), false);
+  assert.equal(MockUtterance.created, 0);
+  assert.equal(synthesis.spoken.length, 0);
+  assert.equal(synthesis.listenerCount("voiceschanged"), 0);
+  assert.equal(controller.getDiagnostics().blockedReason, "no-trusted-local-english-voice");
+});
+
+test("remote-only and novelty-only controllers submit zero utterances", async () => {
+  const cases = [
+    [voice("Google US English", "en-US", { localService: false })],
+    [voice("Google UK English Female", "en-GB", { localService: false })],
+    [voice("Samantha", "en-US", { localService: false })],
+    [voice("Cloud English Voice", "en-US", { localService: false })],
+    [voice("Browser Default", "en-US", { localService: false, default: true })],
+    [voice("Zarvox", "en-US", { localService: true }), voice("Eddy", "en-US", { localService: true })]
+  ];
+
+  for (const voices of cases) {
+    MockUtterance.created = 0;
+    const synthesis = new MockSynthesis(voices);
+    const controller = createSpeechController({
+      synthesis,
+      Utterance: MockUtterance,
+      voiceWaitMs: 0
+    });
+
+    assert.equal(await controller.speak("education"), false);
+    assert.equal(MockUtterance.created, 0);
+    assert.equal(synthesis.spoken.length, 0);
+    assert.equal(controller.getDiagnostics().blockedReason, "no-trusted-local-english-voice");
+    assert.doesNotMatch(JSON.stringify(controller.getDiagnostics()), /education/);
+  }
 });
 
 test("one request creates and submits one utterance with safe parameters", async () => {
@@ -238,6 +340,40 @@ test("one request creates and submits one utterance with safe parameters", async
   assert.equal(synthesis.spoken[0].volume, 1);
   assert.equal(synthesis.cancelCalls, 0);
   assert.equal(controller.getDiagnostics().selectedVoiceLocalService, true);
+});
+
+test("normal Windows en-US and local en-GB voices each submit one utterance", async () => {
+  const cases = [
+    {
+      voices: [
+        voice("Google US English", "en-US", { localService: false }),
+        voice("Microsoft Zira Desktop", "en-US", { localService: true })
+      ],
+      expectedName: "Microsoft Zira Desktop"
+    },
+    {
+      voices: [
+        voice("Google UK English Female", "en-GB", { localService: false }),
+        voice("Microsoft Hazel Desktop", "en-GB", { localService: true })
+      ],
+      expectedName: "Microsoft Hazel Desktop"
+    }
+  ];
+
+  for (const { voices, expectedName } of cases) {
+    MockUtterance.created = 0;
+    const synthesis = new MockSynthesis(voices);
+    const controller = createSpeechController({
+      synthesis,
+      Utterance: MockUtterance
+    });
+
+    assert.equal(await controller.speak("education"), true);
+    assert.equal(MockUtterance.created, 1);
+    assert.equal(synthesis.spoken.length, 1);
+    assert.equal(synthesis.spoken[0].voice.name, expectedName);
+    assert.equal(synthesis.spoken[0].voice.localService, true);
+  }
 });
 
 test("a rapid duplicate request is suppressed without a second utterance", async () => {
@@ -281,7 +417,7 @@ test("a different word still replaces active extension-owned speech immediately"
 });
 
 test("cancellation is invoked only for an active owned utterance", async () => {
-  const synthesis = new MockSynthesis([voice("Google US English", "en-US")]);
+  const synthesis = new MockSynthesis([voice("Samantha", "en-US")]);
   const controller = createSpeechController({
     synthesis,
     Utterance: MockUtterance
@@ -299,7 +435,7 @@ test("cancellation is invoked only for an active owned utterance", async () => {
 });
 
 test("a thrown cancellation preserves ownership and prevents overlapping replacement", async () => {
-  const synthesis = new MockSynthesis([voice("Google US English", "en-US")]);
+  const synthesis = new MockSynthesis([voice("Samantha", "en-US")]);
   const controller = createSpeechController({
     synthesis,
     Utterance: MockUtterance
