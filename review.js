@@ -95,38 +95,12 @@
     return word || expression;
   }
 
-  function reviewCardKey(task, item) {
-    const text = reviewLabel(task, item).toLowerCase();
-    const sentence = normalizeText(
-      item && (item.original_sentence || item.sentence || item.context),
-    ).toLowerCase();
-    const source = normalizeText(
-      item && item.source_url,
-    ).toLowerCase();
-    return [normalizeText(task && task.item_type).toLowerCase(), text, sentence || source].join("\u0000");
-  }
-
   function dedupeReviewTasks(tasks, data = state.data) {
-    const seenIds = new Set();
-    const seenParents = new Set();
-    const seenCards = new Set();
     const result = [];
-
-    for (const task of Array.isArray(tasks) ? tasks : []) {
+    for (const task of STORE.distinctReviewTasks(tasks)) {
       const item = findReviewItem(task, data);
       const label = reviewLabel(task, item);
-      if (!item || !label) continue;
-
-      const id = normalizeText(task && task.id);
-      const parentId = normalizeText(task && task.item_id);
-      const cardKey = reviewCardKey(task, item);
-      if ((id && seenIds.has(id)) || (parentId && seenParents.has(parentId)) || seenCards.has(cardKey)) {
-        continue;
-      }
-      if (id) seenIds.add(id);
-      if (parentId) seenParents.add(parentId);
-      seenCards.add(cardKey);
-      result.push({ task, item, label });
+      if (item && label) result.push({ task, item, label });
     }
     return result;
   }
@@ -173,7 +147,7 @@
     if (!text) return "";
     try {
       const parsed = new URL(text);
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
+      return !parsed.username && !parsed.password && ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
     } catch (_) {
       return "";
     }
@@ -196,11 +170,9 @@
     const { task, item, label } = entry;
     const sources = [item, task];
     const rows = [];
-    const seenValues = new Set();
     const add = (name, value, url = "") => {
       const text = normalizeText(value);
-      if (!text || seenValues.has(text.toLowerCase())) return;
-      seenValues.add(text.toLowerCase());
+      if (!text) return;
       rows.push({ name, value: text, url: safeHttpUrl(url) });
     };
 
@@ -212,10 +184,8 @@
       add("Full expression", expression);
     }
 
-    add("Source sentence", firstValue(sources, ["original_sentence", "sentence", "context"]));
-
-    const sourceTitle = firstValue(sources, ["source_title", "article_title", "title"]);
-    const sourceUrl = firstValue(sources, ["source_url", "article_url", "url"]);
+    const {sentence, title: sourceTitle, url: sourceUrl} = STORE.cardSource(item);
+    add("Source sentence", sentence);
     if (sourceTitle && !GENERIC_SOURCE_TITLES.has(sourceTitle.toLowerCase())) {
       add("Source article", sourceTitle, sourceUrl);
     } else if (safeHttpUrl(sourceUrl)) {
@@ -303,7 +273,7 @@
     elements["detail-list"].replaceChildren();
     for (const row of detailEntries(entry)) {
       const container = document.createElement("div");
-      container.className = "aimread-detail-row";
+      container.className = "review-detail-row";
       const term = document.createElement("dt");
       term.textContent = row.name;
       const value = document.createElement("dd");
@@ -357,7 +327,7 @@
     renderProgress();
 
     if (!entry) {
-      if (!state.sessionTotal && state.invalidParentCount) {
+      if (state.invalidParentCount) {
         elements.empty.querySelector("h2").textContent = "Review unavailable";
         elements.empty.querySelector("p").textContent = "Some review cards could not be linked. Try again later.";
         setStatus("Review cards could not be linked.", "error");
@@ -455,21 +425,61 @@
     setStatus("Saving review…");
     try {
       if (action === "good") {
-        await STORE.completeReviewTask(taskId);
+        await STORE.completeReviewTask(taskId, entry.task);
       } else if (action === "hard") {
-        await STORE.markReviewTaskHard(taskId);
+        await STORE.markReviewTaskHard(taskId, entry.task);
       } else if (action === "again") {
-        await STORE.markReviewTaskAgain(taskId);
+        await STORE.markReviewTaskAgain(taskId, entry.task);
       }
 
       state.queue.shift();
       state.completed = Math.min(state.sessionTotal, state.completed + 1);
+      if (!state.queue.length) {
+        // A completed overdue stage can make its successor due today. Refresh
+        // only at the end of this batch and require another explicit reveal.
+        state.revealedTaskIds.clear();
+        try {
+          state.data = await STORE.getData();
+          state.queue = buildReviewQueue(state.data);
+          state.invalidParentCount = invalidParentTaskCount(state.data);
+          state.sessionTotal = state.completed + state.queue.length;
+        } catch {
+          state.processing = false;
+          elements.card.hidden = true;
+          elements.empty.hidden = false;
+          elements.empty.querySelector("h2").textContent = "Review saved";
+          elements.empty.querySelector("p").textContent = "Reopen this page to check the remaining cards.";
+          setStatus("Review saved. Could not refresh the queue.", "error");
+          renderProgress();
+          return true;
+        }
+      }
       state.processing = false;
       render();
       return true;
-    } catch (_) {
+    } catch (error) {
+      if (error.code === "STALE_REVIEW") {
+        cancelReviewOwnedSpeech();
+        state.revealedTaskIds.clear();
+        state.queue = [];
+        let message = error.message;
+        try {
+          state.data = await STORE.getData();
+          state.queue = buildReviewQueue(state.data);
+          state.invalidParentCount = invalidParentTaskCount(state.data);
+        } catch {
+          message = "Review changed. Reopen this page to refresh. / 卡片已变化，请重新打开复习页。";
+        }
+        state.processing = false;
+        state.sessionTotal = state.completed + state.queue.length;
+        render();
+        setStatus(message, "error");
+        return false;
+      }
       state.processing = false;
-      setStatus("Could not save this review. Please try again.", "error");
+      const rejected = ["QUOTA_EXCEEDED","STORAGE_WRITE_FAILED"].includes(error?.code);
+      setStatus(rejected ? "Could not save this review. Please try again." :
+        error?.message || "Check the queue before trying again. / 请先核对复习队列。", "error");
       setActionDisabled(!state.revealedTaskIds.has(taskId));
       return false;
     }
@@ -547,7 +557,6 @@
     allLearningItems,
     findReviewItem,
     reviewLabel,
-    reviewCardKey,
     dedupeReviewTasks,
     buildReviewQueue,
     invalidParentTaskCount,

@@ -300,11 +300,7 @@ Record:
 - candidate extension ID;
 - loaded path.
 
-Candidate path:
-
-```text
-/Users/fanwang/Documents/AIM-Reader-GitHub-Publish-v1.3.6.2-Mac/repo-macos-natural-voice-candidate
-```
+Use the isolated checkout of `fix/macos-natural-speak-voice`.
 
 Do not delete or re-add the production extension. Use the established
 candidate card or an isolated diagnostic Chrome profile without real saved
@@ -368,9 +364,8 @@ Repeat the fixed test with:
 
 ## 13. Manual Acceptance Result
 
-On 2026-07-31, after reloading candidate extension ID
-`gnhkipgmeglblkiffinhinffedcchoaa` from the expected Finder worktree and
-refreshing AIM Reader:
+On 2026-07-31, after verifying the candidate ID, reloading the extension from
+the expected worktree and refreshing AIM Reader:
 
 - B content-page Speak: accepted; no sharp or unnatural voice;
 - C in-page Review Queue Speak: accepted; no sharp or unnatural voice;

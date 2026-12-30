@@ -253,11 +253,7 @@ or identity field changed.
 
 ## 13. Mac Manual Checklist
 
-The feature branch is physically stored in:
-
-```text
-/Users/fanwang/Documents/AIM-Reader-GitHub-Publish-v1.3.6.2-Mac/repo
-```
+Use the isolated checkout of `fix/trusted-local-speech-gate` that contains `manifest.json`.
 
 Because an unpacked extension's ID and storage can depend on its absolute path,
 test this worktree only in an isolated test Chrome profile or an already
@@ -267,7 +263,7 @@ data-bearing production card, and do not assume that the previously accepted
 
 1. In the isolated test environment, open `chrome://extensions` and enable
    Developer mode.
-2. Load or reload the unpacked extension from the exact path above.
+2. Load or reload the unpacked extension from that checkout.
 3. Refresh the AIM Reader page.
 4. Use the same non-private word `education` for every comparison.
 5. Test popup Speak, B content-page Speak, C in-page Review Queue Speak, and

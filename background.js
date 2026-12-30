@@ -11,6 +11,8 @@ const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`
 const RECOVERY_FORMAT_VERSION = 1;
 const RECENT_MUTATION_LIMIT = 32;
 const REVIEW_WORKSPACE_MESSAGE_TYPE = "AIMREAD_OPEN_REVIEW_WORKSPACE";
+const STARTUP = Symbol("startup");
+let provisionalGeneration;
 let mutationQueue = Promise.resolve();
 let reviewWorkspaceOpenPromise = null;
 
@@ -36,7 +38,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   chrome.tabs.sendMessage(tab.id, {
     type: "AIMREAD_SAVE_SELECTION",
     text: info.selectionText || ""
-  }).catch(error => {
+  }, {frameId: info.frameId ?? 0}).catch(error => {
     console.warn("[AimReaderTracker] context menu message failed", error);
   });
 });
@@ -50,7 +52,7 @@ chrome.notifications.onClicked.addListener(notificationId => {
   chrome.tabs.create({ url: "https://aim-read.top/" });
 });
 
-enqueueBrokerOperation("REPAIR_INTEGRITY", {}, AimReadStore.createMutationId()).catch(error => {
+enqueueBrokerOperation("REPAIR_INTEGRITY", {}, AimReadStore.createMutationId(), false, STARTUP).catch(error => {
   console.warn("[AimReaderTracker] startup integrity repair failed", sanitizeBrokerError(error));
 });
 
@@ -134,7 +136,68 @@ function handleReviewWorkspaceMessage(message, sender, sendResponse) {
   return true;
 }
 
+function handleBackupMessage(message, sender, sendResponse) {
+  if (!isTrustedBrokerSender(sender)) return false;
+  const page = chrome.runtime.getURL("popup.html") + "#backup";
+  if (message.type === "AIMREAD_OPEN_BACKUP") {
+    chrome.tabs.create({ url: page }).then(
+      () => sendResponse({ok: true}), () => sendResponse({ok: false})
+    );
+    return true;
+  }
+  // Only the packaged page can submit a file. Never accept a restore from the website.
+  if (sender.url !== page || sender.frameId !== 0) return false;
+  const run = mutationQueue.then(async () => {
+    const {data, settings, counts} = await AimReadStore.inspectBackup(message.backup);
+    const main = AimReadStore.STORE_KEY;
+    const keys = [main, SETTINGS_KEY, AimReadStore.RECOVERY_KEY];
+    const prior = await chrome.storage.local.get(keys);
+    if (keys.some(k => Object.hasOwn(prior, k))) return { ok: false, reason: "occupied" };
+    if (message.type === "AIMREAD_CHECK_BACKUP") return {ok: true, counts};
+    const now = new Date().toISOString();
+    data.meta = {library_generation: AimReadStore.createMutationId(), created_at: now, updated_at: now, storage_revision: 1,
+      last_mutation_id: AimReadStore.createMutationId(), last_committed_at: now};
+    const items = { [main]: data };
+    if (settings) items[SETTINGS_KEY] = settings;
+    try {
+      await chrome.storage.local.set(items);
+      const saved = await chrome.storage.local.get(keys);
+      if (AimReadStore.stableJson(saved) === AimReadStore.stableJson(items)) return {ok: true, counts};
+    } catch {
+      // There may already be a commit. Do not repeat or try to undo a partial write.
+    }
+    return {ok: false, reason: "unverified"};
+  });
+  mutationQueue = run.then(() => undefined, () => undefined);
+  run.then(sendResponse, () => sendResponse({ok: false, reason: "invalid"}));
+  return true;
+}
+
 function handleBrokerMessage(message, sender, sendResponse) {
+  if (message?.type === "AIMREAD_DOCUMENT_CONTEXT") {
+    if (isTrustedBrokerSender(sender) && Number.isInteger(sender.tab?.id) &&
+        Number.isInteger(sender.frameId) && sender.documentId) {
+      sendResponse({tabId:sender.tab.id, frameId:sender.frameId, documentId:sender.documentId});
+    } else sendResponse(null);
+    return false;
+  }
+  if (message?.type === "AIMREAD_LIBRARY_CONTEXT") {
+    if (!isTrustedBrokerSender(sender)) return false;
+    const run = mutationQueue.then(async () => {
+      const scope = await libraryScope(await readMainAndRecovery());
+      // The client read a pre-generation store before dispatch. A concurrent
+      // restore must not silently bind an already-started action to its new ID.
+      if (message.unbound && scope.library_generation !== provisionalGeneration) throw brokerFailure("STALE_LIBRARY");
+      return scope;
+    });
+    mutationQueue = run.then(() => undefined, () => undefined);
+    run.then(scope => sendResponse({ok: true, ...scope}),
+      error => sendResponse({ok: false, error: sanitizeBrokerError(error)}));
+    return true;
+  }
+  if (["AIMREAD_OPEN_BACKUP", "AIMREAD_CHECK_BACKUP", "AIMREAD_RESTORE_EMPTY"].includes(message?.type)) {
+    return handleBackupMessage(message, sender, sendResponse);
+  }
   if (message?.type === REVIEW_WORKSPACE_MESSAGE_TYPE) {
     return handleReviewWorkspaceMessage(message, sender, sendResponse);
   }
@@ -152,7 +215,10 @@ function handleBrokerMessage(message, sender, sendResponse) {
   let mutationId;
   try {
     operation = message.operation;
-    payload = message.payload || {};
+    payload = message.payload;
+    if (![message.library_generation, message.profile_id].every(x => typeof x === "string" && x.trim())) {
+      throw brokerFailure("STALE_LIBRARY");
+    }
     mutationId = validateMutationId(message.mutation_id);
     AimReadStore.validateBrokerOperation(operation, payload);
   } catch (error) {
@@ -160,7 +226,8 @@ function handleBrokerMessage(message, sender, sendResponse) {
     return false;
   }
 
-  enqueueBrokerOperation(operation, payload, mutationId).then(
+  const scope = {library_generation: message.library_generation, profile_id: message.profile_id};
+  enqueueBrokerOperation(operation, payload, mutationId, message.retry_only === true, scope).then(
     result => sendResponse({ ok: true, result }),
     error => sendResponse({ ok: false, error: sanitizeBrokerError(error) })
   );
@@ -173,37 +240,136 @@ function isTrustedBrokerSender(sender) {
   return sender?.id === expectedId;
 }
 
-function enqueueBrokerOperation(operation, payload, mutationId) {
-  const run = mutationQueue.then(() => executeBrokerOperation(operation, payload, mutationId));
+// The first write pins a durable generation. Until then use a worker-owned
+// provisional token, shared across idle worker restarts by the browser session.
+// No local key is created by a read, backup preview, or no-op startup.
+async function libraryScope(stored) {
+  const a = stored.main?.meta?.library_generation;
+  const b = stored.recovery?.library_generation;
+  if ((a !== undefined && !validGeneration(a)) || (b !== undefined && !validGeneration(b)) ||
+      (a && b && a !== b)) throw brokerFailure("RECOVERY_AMBIGUOUS");
+  if (!a && !b && !provisionalGeneration) {
+    const key = AimReadStore.STORE_KEY + "Provisional";
+    const session = chrome.storage.session;
+    const existing = session && (await session.get(key))[key];
+    const generation = validGeneration(existing) ? existing : AimReadStore.createMutationId();
+    if (session && generation !== existing) await session.set({[key]: generation});
+    provisionalGeneration = generation;
+  }
+  return {library_generation: a || b || provisionalGeneration,
+    profile_id: AimReadStore.getActiveProfileId(stored.main)};
+}
+
+function validGeneration(generation) {
+  return typeof generation === "string" && Boolean(generation.trim());
+}
+
+function validateBinding(scope, actual, operation, payload, code = "STALE_LIBRARY") {
+  if (scope.library_generation !== actual.library_generation || scope.profile_id !== actual.profile_id) {
+    throw brokerFailure(code);
+  }
+  if (operation === "COMPLETE_REVIEW_TASK" ||
+      (operation === "UPDATE_RECORD" && payload.collection === "review_tasks")) {
+    if (payload.expected?.library_generation !== actual.library_generation ||
+        payload.expected?.profile_id !== actual.profile_id) throw brokerFailure(code);
+  }
+}
+
+function fingerprint(operation, payload, id, scope) {
+  // Target identifiers, expected card and patches are all part of the payload.
+  // retry_only describes transport, not the request being confirmed.
+  return AimReadStore.backupChecksum([scope.library_generation, id, scope.profile_id, operation, payload]);
+}
+
+function enqueueBrokerOperation(operation, payload, mutationId, retryOnly, scope) {
+  const run = mutationQueue.then(() => executeBrokerOperation(operation, payload, mutationId, retryOnly, scope));
   mutationQueue = run.then(() => undefined, () => undefined);
   return run;
 }
 
-async function executeBrokerOperation(operation, payload, mutationId) {
+async function executeBrokerOperation(operation, payload, mutationId, retryOnly, scope) {
   mutationId = validateMutationId(mutationId);
   AimReadStore.validateBrokerOperation(operation, payload);
-  if (operation === "UPDATE_SETTING") return updateSettingField(payload);
-  await reconcileRecoveryState();
-  return commitMainMutation(operation, payload, mutationId);
+  const stored = await readMainAndRecovery();
+  const recovery = normalizeRecoveryState(stored.recovery);
+  if (scope === STARTUP && !recovery.pending && !stored.main) return;
+  const actual = await libraryScope(stored);
+  if (scope === STARTUP) scope = actual;
+  validateBinding(scope, actual, operation, payload);
+  const digest = await fingerprint(operation, payload, mutationId, scope);
+  const request = {...scope, fingerprint: digest};
+  // Reject an ID collision before any repair or replay can have a side effect.
+  if (recovery.pending?.mutation_id === mutationId && recovery.pending.fingerprint !== digest) {
+    throw brokerFailure("MUTATION_CONFLICT");
+  }
+  const repeat = verifiedReceipt(stored, recovery, mutationId, request);
+  if (repeat !== undefined) {
+    if (operation === "UPDATE_SETTING") return settingResult(stored, recovery, payload.key, scope, true);
+    return repeat && typeof repeat === "object" ? {...repeat, already_committed: true} : repeat;
+  }
+  // An interrupted prepare is not evidence of a commit or permission to
+  // carry out the action on boot. Resume only at the sender's exact request.
+  const interrupted = recovery.last_error?.interrupted;
+  if (retryOnly && recovery.pending?.mutation_id !== mutationId && interrupted?.mutation_id !== mutationId) {
+    throw brokerFailure("UNVERIFIED_RETRY");
+  }
+  if (recovery.pending) {
+    const confirmed = await reconcileRecoveryState(stored, recovery, actual, mutationId);
+    if (confirmed !== undefined) return confirmed;
+    return executeBrokerOperation(operation, payload, mutationId, retryOnly, scope);
+  }
+  if (recovery.state === "ambiguous") throw brokerFailure("RECOVERY_AMBIGUOUS");
+  if (interrupted) {
+    if (interrupted.mutation_id === mutationId) {
+      if (interrupted.fingerprint !== digest) throw brokerFailure("MUTATION_CONFLICT");
+      if (safeRevision(AimReadStore.normalizeData(stored.main)) !== interrupted.base_revision ||
+          String(stored.main?.meta?.last_mutation_id || "") !== interrupted.base_last_mutation_id) {
+        throw brokerFailure("UNVERIFIED_RETRY");
+      }
+    } else {
+      // The next actual write supersedes the interrupted request. Keep only
+      // an ID blocker. Neither a boot nor a no-op can silently apply it.
+      retire(recovery, interrupted.mutation_id, interrupted.fingerprint, null);
+      recovery.last_error = null;
+      recovery.state = "idle";
+    }
+  }
+  if (operation === "UPDATE_SETTING") return updateSettingField(payload, mutationId, request, stored, recovery);
+  return commitMainMutation(operation, payload, mutationId, request, stored, recovery);
 }
 
-async function commitMainMutation(operation, payload, mutationId, replay = null) {
-  const stored = await readMainAndRecovery();
-  const current = AimReadStore.normalizeData(stored.main);
-  const recovery = normalizeRecoveryState(stored.recovery);
-  const baseRevision = AimReadStore.getStorageRevision(current);
-  const duplicate = findVerifiedMutation(recovery, mutationId);
-  if (duplicate) return duplicate.result ?? { already_committed: true };
-  if (String(current.meta?.last_mutation_id || "") === mutationId) {
-    return { already_committed: true };
+function verifiedReceipt(stored, recovery, id, request) {
+  const recent = recovery.recent.find(entry => entry?.mutation_id === id);
+  const retired = recovery.retired_ids.includes(id) || Object.hasOwn(recovery.retired_receipts, id);
+  if (!recent && !retired) {
+    if (stored.main?.meta?.last_mutation_id === id && recovery.pending?.mutation_id !== id) {
+      throw brokerFailure("UNVERIFIED_RETRY");
+    }
+    return;
   }
+  const receipt = recent || (Object.hasOwn(recovery.retired_receipts, id) && recovery.retired_receipts[id]);
+  if (!receipt?.fingerprint || !recovery.library_generation || (recent && recent.status !== "verified")) {
+    throw brokerFailure("UNVERIFIED_RETRY");
+  }
+  if (receipt.fingerprint !== request.fingerprint) throw brokerFailure("MUTATION_CONFLICT");
+  if (receipt.result == null || (stored.main?.meta?.last_mutation_id === id &&
+      stored.main.meta.last_request_fingerprint !== receipt.fingerprint)) throw brokerFailure("UNVERIFIED_RETRY");
+  return receipt.result;
+}
 
+async function commitMainMutation(operation, payload, mutationId, request, stored, recovery) {
+  const current = AimReadStore.normalizeData(stored.main);
+  const baseRevision = AimReadStore.getStorageRevision(current);
   const applied = AimReadStore.applyBrokerOperation(stored.main, operation, payload);
-  if (!applied.changed) return applied.result;
+  if (!applied.changed) {
+    return applied.result;
+  }
 
   const targetRevision = baseRevision + 1;
   const committedAt = new Date().toISOString();
   const committed = AimReadStore.prepareDataForCommit(applied.data, {
+    library_generation: request.library_generation,
+    last_request_fingerprint: request.fingerprint,
     storage_revision: targetRevision,
     last_mutation_id: mutationId,
     last_committed_at: committedAt
@@ -212,19 +378,21 @@ async function commitMainMutation(operation, payload, mutationId, replay = null)
 
   const summary = summarizeMutation(operation, payload, applied.result, targetRevision, committedAt);
   const pending = {
+    ...request,
     mutation_id: mutationId,
     operation_type: operation,
     payload,
     base_revision: baseRevision,
     base_last_mutation_id: String(current.meta?.last_mutation_id || ""),
     target_revision: targetRevision,
-    started_at: replay?.started_at || committedAt,
-    attempts: replay ? Number(replay.attempts || 1) + 1 : 1,
+    started_at: committedAt,
+    attempts: 1,
     target: summary.target,
     result: summary.result
   };
   const pendingRecovery = {
     ...recovery,
+    library_generation: request.library_generation,
     format_version: RECOVERY_FORMAT_VERSION,
     state: "pending",
     pending,
@@ -251,55 +419,70 @@ async function commitMainMutation(operation, payload, mutationId, replay = null)
 
   const readbackRevision = safeRevision(readback);
   const readbackMutationId = String(readback.meta?.last_mutation_id || "");
-  if (readbackRevision !== targetRevision || readbackMutationId !== mutationId) {
+  if (readbackRevision !== targetRevision || readbackMutationId !== mutationId ||
+      readback.meta?.library_generation !== request.library_generation ||
+      readback.meta?.last_request_fingerprint !== request.fingerprint) {
     await markRecoveryAmbiguous(pendingRecovery, "READBACK_MISMATCH");
     throw brokerFailure("READBACK_MISMATCH", "The committed data did not match the requested change.");
   }
 
-  await finalizeVerifiedRecovery(pendingRecovery, pending, summary);
+  // The verified main record is the commit point. If receipt compaction
+  // fails, its durable pending marker still proves the identical transaction.
+  try {
+    await finalizeVerifiedRecovery(pendingRecovery, pending, summary);
+  } catch (error) {
+    debugLog("receipt pending", error.code);
+  }
   AimReadStore.log("broker mutation verified", { operation, revision: targetRevision });
   return applied.result;
 }
 
-async function reconcileRecoveryState() {
-  const stored = await readMainAndRecovery();
-  const recovery = normalizeRecoveryState(stored.recovery);
+async function reconcileRecoveryState(stored, recovery, scope, requestedId) {
   const pending = recovery.pending;
-  if (recovery.state === "ambiguous") {
+  const ambiguous = recovery.state === "ambiguous";
+  if (ambiguous && (recovery.last_error?.code !== "READBACK_FAILED" || !pending)) {
     throw brokerFailure("RECOVERY_AMBIGUOUS", "Recovery state requires manual inspection.");
   }
   if (!pending) {
     return;
   }
 
-  if (!validPendingMutation(pending)) {
-    await markRecoveryAmbiguous(recovery, "RECOVERY_AMBIGUOUS");
-    throw brokerFailure("RECOVERY_AMBIGUOUS", "Recovery state requires manual inspection.");
-  }
-
+  // Do not bless or rewrite an older version's unfinished transaction.
+  if (!validPendingMutation(pending) || !recovery.library_generation ||
+      !pending.fingerprint || pending.result == null) throw brokerFailure("RECOVERY_AMBIGUOUS");
+  validateBinding(pending, scope, pending.operation_type, pending.payload, "RECOVERY_AMBIGUOUS");
+  const digest = await fingerprint(pending.operation_type, pending.payload, pending.mutation_id, pending);
+  if (pending.fingerprint !== digest || recovery.recent.some(e => e?.mutation_id === pending.mutation_id) ||
+      recovery.retired_ids.includes(pending.mutation_id)) throw brokerFailure("RECOVERY_AMBIGUOUS");
   const main = AimReadStore.normalizeData(stored.main);
   const revision = safeRevision(main);
   const lastMutationId = String(main.meta?.last_mutation_id || "");
-  if (revision === pending.target_revision && lastMutationId === pending.mutation_id) {
-    await finalizeVerifiedRecovery(recovery, pending, {
-      target: pending.target || null,
-      result: pending.result ?? { already_committed: true }
-    });
+  if (revision === pending.target_revision && lastMutationId === pending.mutation_id &&
+      main.meta?.library_generation === pending.library_generation &&
+      main.meta?.last_request_fingerprint === pending.fingerprint) {
+    try {
+      await finalizeVerifiedRecovery(recovery, pending, {target: pending.target, result: pending.result});
+    } catch (error) {
+      if (requestedId !== pending.mutation_id) throw error;
+    }
+    if (requestedId === pending.mutation_id) {
+      return typeof pending.result === "object" ? {...pending.result, already_committed:true} : pending.result;
+    }
     return;
   }
 
+  // If both main and failure-marker writes were rejected, the same
+  // prepare marker can survive a crash. Never execute its stored payload.
   const baseMatches = revision === pending.base_revision &&
     lastMutationId === String(pending.base_last_mutation_id || "");
-  if (["pending", "ambiguous"].includes(recovery.state) &&
-      baseMatches && Number(pending.attempts || 1) < 2) {
-    await commitMainMutation(
-      pending.operation_type,
-      pending.payload,
-      pending.mutation_id,
-      pending
-    );
+  if (!ambiguous && recovery.state === "pending" && baseMatches) {
+    const interrupted = {mutation_id: pending.mutation_id, fingerprint: digest,
+      base_revision: revision, base_last_mutation_id: lastMutationId};
+    await writeRecoveryState({...recovery, state:"failed", pending:null,
+      last_error:{code:"STORAGE_WRITE_FAILED", at:new Date().toISOString(), interrupted}});
     return;
   }
+  if (ambiguous) throw brokerFailure("RECOVERY_AMBIGUOUS", "Cannot verify the pending write.");
 
   await markRecoveryAmbiguous(recovery, "RECOVERY_AMBIGUOUS");
   throw brokerFailure("RECOVERY_AMBIGUOUS", "Recovery state requires manual inspection.");
@@ -307,9 +490,10 @@ async function reconcileRecoveryState() {
 
 async function readMainAndRecovery() {
   try {
-    const stored = await chrome.storage.local.get([AimReadStore.STORE_KEY, AimReadStore.RECOVERY_KEY]);
+    const stored = await chrome.storage.local.get([AimReadStore.STORE_KEY, AimReadStore.RECOVERY_KEY, SETTINGS_KEY]);
     return {
       main: stored[AimReadStore.STORE_KEY],
+      settings: stored[SETTINGS_KEY] || {},
       recovery: stored[AimReadStore.RECOVERY_KEY]
     };
   } catch {
@@ -320,6 +504,20 @@ async function readMainAndRecovery() {
 function normalizeRecoveryState(raw) {
   const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const states = ["idle", "pending", "failed", "ambiguous"];
+  if ((source.state === "pending" && !source.pending) ||
+      (source.pending && !["pending", "ambiguous"].includes(source.state)) ||
+      (source.pending && (typeof source.pending !== "object" || Array.isArray(source.pending)))) {
+    throw brokerFailure("RECOVERY_AMBIGUOUS");
+  }
+  for (const name of ["retired_receipts", "settings_revisions"]) {
+    if (Object.hasOwn(source, name) && (!source[name] || typeof source[name] !== "object" || Array.isArray(source[name]))) {
+      throw brokerFailure("RECOVERY_AMBIGUOUS");
+    }
+  }
+  if (Object.hasOwn(source, "retired_ids") && (!Array.isArray(source.retired_ids) ||
+      !source.retired_ids.every(id => typeof id === "string" && id))) {
+    throw brokerFailure("RECOVERY_AMBIGUOUS");
+  }
   return {
     ...source,
     format_version: RECOVERY_FORMAT_VERSION,
@@ -327,6 +525,8 @@ function normalizeRecoveryState(raw) {
     pending: source.pending && typeof source.pending === "object" && !Array.isArray(source.pending)
       ? source.pending
       : null,
+    retired_ids: source.retired_ids || [],
+    retired_receipts: source.retired_receipts || {},
     recent: Array.isArray(source.recent) ? source.recent.slice(0, RECENT_MUTATION_LIMIT) : [],
     last_error: source.last_error && typeof source.last_error === "object" ? source.last_error : null
   };
@@ -348,12 +548,15 @@ function validPendingMutation(pending) {
   }
 }
 
-function findVerifiedMutation(recovery, mutationId) {
-  return recovery.recent.find(item => item?.mutation_id === mutationId && item.status === "verified") || null;
+function retire(recovery, id, digest, result) {
+  recovery.retired_ids.push(id);
+  // Legacy IDs without a receipt stay blockers, never confirmations.
+  if (digest && result != null) recovery.retired_receipts[id] = {fingerprint: digest, result};
 }
 
 async function finalizeVerifiedRecovery(recovery, pending, summary) {
   const entry = {
+    fingerprint: pending.fingerprint,
     mutation_id: pending.mutation_id,
     revision: pending.target_revision,
     operation_type: pending.operation_type,
@@ -362,10 +565,12 @@ async function finalizeVerifiedRecovery(recovery, pending, summary) {
     result: summary.result ?? { already_committed: true },
     completed_at: new Date().toISOString()
   };
-  const recent = [
-    entry,
-    ...recovery.recent.filter(item => item?.mutation_id !== entry.mutation_id)
-  ].slice(0, RECENT_MUTATION_LIMIT);
+  // Retain compact results and fingerprints, never retired request bodies.
+  const recent = [entry, ...recovery.recent];
+  while (recent.length > RECENT_MUTATION_LIMIT) {
+    const old = recent.pop();
+    if (old?.status === "verified") retire(recovery, old.mutation_id, old.fingerprint, old.result);
+  }
   await writeRecoveryState({
     ...recovery,
     format_version: RECOVERY_FORMAT_VERSION,
@@ -378,6 +583,7 @@ async function finalizeVerifiedRecovery(recovery, pending, summary) {
 
 async function markRecoveryFailed(recovery, code) {
   try {
+    retire(recovery, recovery.pending.mutation_id, recovery.pending.fingerprint, null);
     await writeRecoveryState({
       ...recovery,
       state: "failed",
@@ -455,7 +661,7 @@ function safeRevision(data) {
 }
 
 function validateMutationId(value) {
-  if (typeof value !== "string" || !value.trim()) {
+  if (typeof value !== "string" || !value.trim() || value.length > 256 || value === "__proto__") {
     throw brokerFailure("INVALID_PAYLOAD", "Mutation ID is required.");
   }
   return value;
@@ -472,24 +678,35 @@ function storageWriteError(cause, fallbackCode, message) {
   return brokerFailure(/quota|QUOTA_BYTES|MAX_WRITE/i.test(detail) ? "QUOTA_EXCEEDED" : fallbackCode, message);
 }
 
-async function updateSettingField(payload) {
-  const stored = await chrome.storage.local.get(SETTINGS_KEY);
-  const current = stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object"
-    ? stored[SETTINGS_KEY]
-    : {};
-  const next = { ...current, [payload.key]: payload.value };
+function settingResult(stored, recovery, key, scope, replay = false) {
+  const revision = recovery.settings_revisions?.[key] ?? 0;
+  if (!Number.isSafeInteger(revision) || revision < 0) throw brokerFailure("RECOVERY_AMBIGUOUS");
+  return {key, value: Boolean(stored.settings[key]), settings_revision: revision,
+    library_generation: scope.library_generation, already_committed: replay};
+}
+
+async function updateSettingField({key, value}, mutationId, request, stored, recovery) {
+  const version = settingResult(stored, recovery, key, request).settings_revision + 1;
+  if (!Number.isSafeInteger(version)) throw brokerFailure("RECOVERY_AMBIGUOUS");
+  recovery.library_generation = request.library_generation;
+  recovery.settings_revisions = {...recovery.settings_revisions, [key]: version};
+  retire(recovery, mutationId, request.fingerprint, {key, value, settings_revision: version});
+  const settings = {...stored.settings, [key]: value};
   try {
-    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
-  } catch {
-    const error = new Error("The local settings write failed.");
-    error.code = "STORAGE_WRITE_FAILED";
-    throw error;
+    await chrome.storage.local.set({[SETTINGS_KEY]: settings, [AimReadStore.RECOVERY_KEY]: recovery});
+  } catch (cause) {
+    throw storageWriteError(cause, "STORAGE_WRITE_FAILED", "The local settings write failed.");
   }
-  return { key: payload.key, value: payload.value };
+  return settingResult({settings}, recovery, key, request);
 }
 
 function sanitizeBrokerError(error) {
   const code = [
+    "STALE_LIBRARY",
+    "MUTATION_CONFLICT",
+    "REVIEW_CHAIN_UNKNOWN",
+    "UNVERIFIED_RETRY",
+    "STALE_REVIEW",
     "INVALID_OPERATION",
     "INVALID_PAYLOAD",
     "INVALID_CANDIDATE",
@@ -507,6 +724,11 @@ function sanitizeBrokerError(error) {
     ? error.code
     : "MUTATION_FAILED";
   const messages = {
+    STALE_LIBRARY: "Library changed. Reload before saving. / 学习库已变化，请刷新后再操作。",
+    MUTATION_CONFLICT: "Conflicting request. Nothing saved. / 提交内容与原操作不符，未写入。",
+    REVIEW_CHAIN_UNKNOWN: "Review history is unclear. Keep the original data. / 无法确认复习轮次，原记录未变。",
+    UNVERIFIED_RETRY: "Save unconfirmed. Check the current record before trying again. / 未能确认保存，请先核对现有记录。",
+    STALE_REVIEW: "Review changed. Check the current card. / 卡片已变化，请重新核对。",
     INVALID_OPERATION: "The requested operation is not supported.",
     INVALID_PAYLOAD: "The requested change is invalid.",
     INVALID_CANDIDATE: "The requested change did not produce valid local data.",
@@ -517,7 +739,7 @@ function sanitizeBrokerError(error) {
     STORAGE_WRITE_FAILED: "The local storage write failed.",
     READBACK_FAILED: "The committed data could not be verified.",
     READBACK_MISMATCH: "The committed data did not match the requested change.",
-    RECOVERY_AMBIGUOUS: "Recovery state requires manual inspection.",
+    RECOVERY_AMBIGUOUS: "Unresolved write. Check the original version before saving. / 存在未确认的写入，请先在原版本核对。",
     QUOTA_EXCEEDED: "Local storage quota was exceeded.",
     MUTATION_FAILED: "The requested change could not be completed."
   };
@@ -528,7 +750,7 @@ function createContextMenu() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_ID,
-      title: "Record selected word/expression",
+      title: "Review selected word / 核对选词",
       contexts: ["selection"],
       documentUrlPatterns: [
         "https://aim-read.top/*",

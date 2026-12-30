@@ -3,9 +3,10 @@
   --review-card: #ffffff;
   --review-foreground: #3d3929;
   --review-strong: #2a2620;
-  --review-muted: #83827d;
+  --review-muted: #656359;
   --review-border: #dad9d4;
-  --review-primary: #c96442;
+  --review-primary: #a34224;
+  --review-on-primary: #fff;
   --review-primary-soft: #f5e5df;
   --review-danger: #dc2626;
   --review-danger-soft: #fef2f2;
@@ -33,7 +34,8 @@
   --review-strong: #faf9f5;
   --review-muted: #aaa89f;
   --review-border: #3e3e38;
-  --review-primary: #d97757;
+  --review-primary: #f39778;
+  --review-on-primary: #241d19;
   --review-primary-soft: #3a2822;
   --review-danger: #f87171;
   --review-danger-soft: #3b1f22;
@@ -129,7 +131,7 @@ button:disabled {
   place-items: center;
   border-radius: 8px;
   background: var(--review-primary);
-  color: #ffffff;
+  color: var(--review-on-primary);
   font-size: 18px;
   font-weight: 800;
 }

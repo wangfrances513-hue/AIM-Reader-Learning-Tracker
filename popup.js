@@ -1,6 +1,6 @@
 const CONFIG = globalThis.AIMREAD_CONFIG || {};
-const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.2";
-const POPUP_DISPLAY_VERSION = CONFIG.pluginVersion || "1.3.6.2";
+const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.3";
+const POPUP_DISPLAY_VERSION = CONFIG.pluginVersion || "1.3.6.3";
 const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`;
 let speechModulePromise = null;
 let popupSpeechRequestId = 0;
@@ -91,6 +91,7 @@ const state = {
   cardSeed: "",
   diagnostics: null,
   revealedReviewIds: new Set(),
+  renderedReviewTasks: new Map(),
   processingReviewIds: new Set(),
   savingFriends: false
 };
@@ -127,6 +128,10 @@ if (globalThis.__AIMREAD_POPUP_TEST_MODE__) {
     resetPopupSpeechTestState
   };
 } else {
+  if (location.hash === "#backup") {
+    state.activeTab = "advanced";
+    document.body.classList.add("backup-view");
+  }
   registerPopupSpeechLifecycle(window);
   hydratePopupBilingualLabels();
   void initializePopupTheme();
@@ -259,11 +264,12 @@ async function notifyActiveAimReaderDataRefresh() {
 async function init() {
   try {
     await loadState();
-    await migrateMissingD0ReviewTasks();
-    await loadState();
+    if (location.hash !== "#backup") {
+      await migrateMissingD0ReviewTasks();
+      await loadState();
+    }
     bindEvents();
     renderAll();
-    fillManualSourceDefaults();
   } catch (error) {
     console.error("[AimReaderTracker] popup init failed", error);
     document.getElementById("summary").textContent = "Failed to load tracker data.";
@@ -285,6 +291,13 @@ async function migrateMissingD0ReviewTasks() {
 }
 
 function bindEvents() {
+  bindBackupControls();
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area !== "local" || !changes[SETTINGS_KEY]) return;
+    for (const key of ["focus","recall"]) {
+      showCurrentSetting(key, settingSequence[key]).catch(() => {});
+    }
+  });
   document.querySelectorAll("[data-tab]").forEach(button => {
     button.addEventListener("click", () => setActiveTab(button.dataset.tab));
   });
@@ -335,7 +348,6 @@ function setActiveTab(tab) {
   state.activeTab = tab;
   renderTabs();
   if (tab === "today") renderToday();
-  if (tab === "word") fillManualSourceDefaults();
   if (tab === "review") renderReview();
   if (tab === "history") renderHistory();
   if (tab === "friends") renderFriendsProgress();
@@ -379,10 +391,10 @@ async function captureCurrentWord() {
     }
 
     debugLog("requesting selected text");
-    const response = await chrome.tabs.sendMessage(tab.id, { type: "AIMREAD_GET_SELECTION_META" });
+    const response = await chrome.tabs.sendMessage(tab.id, { type: "AIMREAD_GET_SELECTION_META" }, {frameId:0});
     if (!response?.ok) throw new Error(response?.error || "Content script did not return selection data.");
 
-    const wordObject = normalizeWordObject(response.data, tab);
+    const wordObject = normalizeWordObject({...response.data, source_url:"", source_title:""});
     debugLog("received word object", wordObject);
 
     if (!wordObject.word) {
@@ -394,7 +406,7 @@ async function captureCurrentWord() {
 
     state.captured = wordObject;
     renderCapturePreview();
-    setCaptureStatus("Selection captured. Review the card, then Save or Speak.");
+    setCaptureStatus("Check the sentence. No source linked. / 请核对原句，未关联来源。");
   } catch (error) {
     console.error("[AimReaderTracker] capture current word failed", error);
     setCaptureStatus(formatSaveError(error));
@@ -420,7 +432,7 @@ function syncExpressionCard(item) {
   const seed = item ? `${item.word || ""}\n${item.sentence || ""}\n${item.context || ""}` : "";
   if (seed === state.cardSeed) return;
   state.cardSeed = seed;
-  const originalSentence = AimReadStore.normalizeText(item?.original_sentence || item?.sentence || item?.context || "");
+  const originalSentence = AimReadStore.cardSource(item).sentence;
   const fields = {
     "card-use-case": item?.use_case || "",
     "card-original-sentence": originalSentence,
@@ -467,7 +479,7 @@ async function enableWordPicker() {
       setCaptureStatus("No active tab found.");
       return;
     }
-    await chrome.tabs.sendMessage(tab.id, { type: "ENABLE_WORD_PICKER" });
+    await chrome.tabs.sendMessage(tab.id, { type: "ENABLE_WORD_PICKER" }, {frameId:0});
     setTimeout(() => window.close(), 650);
   } catch (error) {
     console.error("[AimReaderTracker] enable word picker failed", error);
@@ -475,23 +487,22 @@ async function enableWordPicker() {
   }
 }
 
-async function fillManualSourceDefaults() {
-  try {
-    const tab = await getActiveTab();
-    if (!tab) return;
-    const titleInput = document.getElementById("manual-source-title");
-    const urlInput = document.getElementById("manual-source-url");
-    if (titleInput && !titleInput.value) titleInput.value = bestSourceTitle("", tab.title, tab.url || "");
-    if (urlInput && !urlInput.value) urlInput.value = tab.url || "";
-  } catch (error) {
-    console.warn("[AimReaderTracker] manual source defaults failed", error);
-  }
-}
-
 async function saveManualWord(event) {
   event.preventDefault();
+  if (state.savingManual) return;
+  state.savingManual = true;
   try {
-    const tab = await getActiveTab();
+    const form = document.getElementById("manual-word").form;
+    const signature = () => JSON.stringify(Array.from(form.elements, field => field.value));
+    const submitted = signature();
+    const link = document.getElementById("manual-source-url").value.trim();
+    if (link) {
+      const url = new URL(link);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+        setCaptureStatus("Check the link or leave it blank. / 请核对网址或留空。");
+        return;
+      }
+    }
     const word = AimReadStore.normalizeText(document.getElementById("manual-word").value);
     const memoryLevel = document.getElementById("manual-memory-level").value || "B";
     const originalSentence = AimReadStore.normalizeText(document.getElementById("manual-original-sentence").value);
@@ -508,9 +519,9 @@ async function saveManualWord(event) {
       meaning: useCase,
       memory_level: memoryLevel,
       note: document.getElementById("manual-note").value,
-      source_title: document.getElementById("manual-source-title").value || tab?.title || "",
-      source_url: document.getElementById("manual-source-url").value || tab?.url || ""
-    }, tab);
+      source_title: document.getElementById("manual-source-title").value,
+      source_url: link
+    });
 
     if (!wordObject.word) {
       setCaptureStatus("Enter a word or expression before saving Manual Add.");
@@ -530,12 +541,17 @@ async function saveManualWord(event) {
     const result = await AimReadStore.saveWord({ ...wordObject, plugin_version: PLUGIN_VERSION });
     debugLog("manual add saved", wordObject);
     state.captured = wordObject;
-    await loadState();
+    let refreshed = false;
+    try { await loadState(); refreshed = true; } catch { /* The commit was already confirmed. */ }
     renderCapturePreview();
     renderToday();
     renderDailyCaptureLimit();
     renderReview();
-    setCaptureStatus(result.duplicate ? duplicateWordMessage() : manualSaveSuccessMessage(wordObject));
+    setCaptureStatus(!refreshed ? "Saved. Reopen to check cards. / 已保存，请重新打开核对词卡。" :
+      result.duplicate ? duplicateWordMessage() : manualSaveSuccessMessage(wordObject));
+    if (submitted !== signature()) return;
+    document.getElementById("manual-source-url").value = "";
+    document.getElementById("manual-source-title").value = "";
     document.getElementById("manual-word").value = "";
     document.getElementById("manual-memory-level").value = "B";
     document.getElementById("manual-original-sentence").value = "";
@@ -545,10 +561,24 @@ async function saveManualWord(event) {
   } catch (error) {
     console.error("[AimReaderTracker] manual save failed", error);
     setCaptureStatus(formatSaveError(error));
+  } finally {
+    state.savingManual = false;
   }
 }
 
 async function saveWordObject(wordObject, successMessage) {
+  if (state.savingCapture) return;
+  state.savingCapture = true;
+  try {
+    return await commitWordObject(wordObject, successMessage);
+  } catch (error) {
+    setCaptureStatus(formatSaveError(error));
+  } finally {
+    state.savingCapture = false;
+  }
+}
+
+async function commitWordObject(wordObject, successMessage) {
   const enriched = enrichWordObject(wordObject);
   const validation = validateMemoryCard(enriched);
   if (validation) {
@@ -567,7 +597,8 @@ async function saveWordObject(wordObject, successMessage) {
   debugLog("save result", result);
   const sentenceWarning = enriched.memory_level === "A" && !enriched.original_sentence ? " Original sentence is recommended." : "";
   setCaptureStatus(result.duplicate ? duplicateWordMessage() : wordSaveSuccessMessage(enriched, successMessage, sentenceWarning));
-  await loadState();
+  try { await loadState(); }
+  catch { setCaptureStatus("Saved. Reopen to check cards. / 已保存，请重新打开核对词卡。"); return; }
   renderToday();
   renderDailyCaptureLimit();
   renderReview();
@@ -592,7 +623,7 @@ function wordSaveSuccessMessage(wordObject, successMessage, suffix = "") {
 function enrichWordObject(wordObject) {
   const level = document.getElementById("memory-level").value || "B";
   const useCase = AimReadStore.normalizeText(document.getElementById("card-use-case").value || wordObject.use_case || wordObject.meaning || "");
-  const originalSentence = AimReadStore.normalizeText(document.getElementById("card-original-sentence").value || wordObject.original_sentence || wordObject.sentence || wordObject.context || "");
+  const originalSentence = AimReadStore.normalizeText(document.getElementById("card-original-sentence").value);
   const mySentence = AimReadStore.normalizeText(document.getElementById("card-my-sentence").value || wordObject.my_sentence || "");
   const hint = AimReadStore.normalizeText(document.getElementById("card-hint").value || wordObject.hint || "");
   return {
@@ -604,6 +635,9 @@ function enrichWordObject(wordObject) {
     use_case: useCase,
     hint,
     original_sentence: originalSentence,
+    sentence: originalSentence,
+    context: originalSentence === AimReadStore.cardSource(wordObject).sentence
+      ? wordObject.context || originalSentence : originalSentence,
     my_sentence: mySentence
   };
 }
@@ -637,6 +671,11 @@ function canSaveWithDailyLimit() {
 
 function renderReview() {
   const groups = reviewGroups();
+  const displayed = new Map([...groups.overdue, ...groups.dueToday].map(task => [task.id, task]));
+  for (const id of state.revealedReviewIds) {
+    if (!displayed.has(id) || displayed.get(id) !== state.renderedReviewTasks.get(id)) state.revealedReviewIds.delete(id);
+  }
+  state.renderedReviewTasks = displayed;
   const remaining = groups.dueToday.length + groups.overdue.length;
   const total = remaining + groups.completedToday.length;
   document.getElementById("review-due-count").textContent = String(groups.dueToday.length);
@@ -669,51 +708,18 @@ function reviewGroups() {
   const end = new Date(`${today}T23:59:59`).getTime();
   const tasks = profileRows("review_tasks").filter(isLearningReviewTask);
   const open = tasks.filter(task => !task.reviewed && !task.archived);
-  const completedToday = dedupeReviewTasks(tasks.filter(task => {
+  const completedToday = AimReadStore.distinctReviewTasks(tasks.filter(task => {
     if (!task.reviewed_at) return false;
     const time = new Date(task.reviewed_at).getTime();
     return time >= start && time <= end;
   }).sort(sortByDueDate));
-  const overdue = dedupeReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() < start).sort(sortByDueDate));
-  const dueToday = dedupeReviewTasks(open.filter(task => {
+  const overdue = AimReadStore.distinctReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() < start).sort(sortByDueDate));
+  const dueToday = AimReadStore.distinctReviewTasks(open.filter(task => {
     const due = new Date(task.review_due_date).getTime();
     return due >= start && due <= end;
   }).sort(sortByDueDate));
   const archivedCount = profileRows("words").filter(item => item.review_status === "archived" || item.archived_at).length;
   return { dueToday, overdue, completedToday, archivedCount };
-}
-
-function dedupeReviewTasks(tasks) {
-  const byId = new Map();
-  tasks.forEach(task => {
-    if (task?.id && !byId.has(task.id)) byId.set(task.id, task);
-  });
-  const byItem = new Map();
-  for (const task of byId.values()) {
-    const key = !task.reviewed && !task.archived && task.item_id
-      ? `${task.item_type}:${task.item_id}:open`
-      : task.id;
-    if (!byItem.has(key)) byItem.set(key, task);
-  }
-  const byCard = new Map();
-  for (const task of byItem.values()) {
-    const item = findReviewItem(task);
-    const cardKey = reviewCardDedupeKey(task, item);
-    const key = !task.reviewed && !task.archived
-      ? `${cardKey}:open`
-      : task.id;
-    if (!byCard.has(key)) byCard.set(key, task);
-  }
-  return Array.from(byCard.values());
-}
-
-function reviewCardDedupeKey(task, item) {
-  const expression = AimReadStore.normalizeWord(item?.expression || item?.word || "");
-  const sentence = AimReadStore.normalizeText(item?.original_sentence || item?.sentence || item?.context || "").toLowerCase();
-  const sourceUrl = AimReadStore.normalizeText(item?.source_url || "").toLowerCase();
-  return expression
-    ? `${task.item_type}:${expression}:${sentence || sourceUrl}`
-    : `${task.item_type}:${task.item_id}`;
 }
 
 function reviewSectionHtml(title, rows, readonly = false, emptyText = "No items.") {
@@ -731,7 +737,7 @@ function reviewTaskHtml(task, readonly) {
   const useCase = item?.use_case || item?.meaning || item?.note || "Recall the word or expression before revealing.";
   const sourceTitle = displaySourceTitle(item);
   const hint = item?.hint || "";
-  const originalSentence = item?.original_sentence || item?.sentence || item?.context || "";
+  const originalSentence = AimReadStore.cardSource(item).sentence;
   const mySentence = item?.my_sentence || "";
   return `
     <article class="review-card">
@@ -803,12 +809,13 @@ async function handleReviewAction(event) {
   if (!button) return;
   const taskId = button.dataset.taskId;
   const action = button.dataset.reviewAction;
+  if (!state.renderedReviewTasks.has(taskId)) return;
   if (action === "reveal") {
     state.revealedReviewIds.add(taskId);
     renderReview();
     return;
   }
-  if (state.processingReviewIds.has(taskId)) return;
+  if (!state.revealedReviewIds.has(taskId) || state.processingReviewIds.has(taskId)) return;
   state.processingReviewIds.add(taskId);
   button.closest(".review-card")?.querySelectorAll("[data-review-action]").forEach(item => {
     item.disabled = true;
@@ -824,10 +831,11 @@ async function handleReviewAction(event) {
 
 async function markReviewGood(taskId) {
   try {
-    const task = profileRows("review_tasks").find(item => item.id === taskId);
+    const task = state.renderedReviewTasks.get(taskId);
+    if (!task) throw new Error("Review task not found.");
     const beforeStage = task?.review_stage || "";
     const item = task ? findReviewItem(task) : null;
-    await AimReadStore.completeReviewTask(taskId);
+    await AimReadStore.completeReviewTask(taskId, task);
     debugLog("review task completed", taskId, beforeStage);
     const next = nextReviewStage(beforeStage, item);
     if (next) debugLog("next review stage generated", next);
@@ -838,16 +846,20 @@ async function markReviewGood(taskId) {
     debugLog("review card updated", { taskId, action: "good", beforeStage, next });
     setReviewStatus(next ? `Good. Completed ${beforeStage}. Next review: ${next}.` : "Good. Final stage complete. Item archived.");
   } catch (error) {
-    console.error("[AimReaderTracker] review complete failed", error);
+    if (error.code === "STALE_REVIEW") {
+      state.revealedReviewIds.delete(taskId);
+      await loadState();
+    }
+    renderReview();
     setReviewStatus(formatSaveError(error));
   }
 }
 
 async function markReviewHard(taskId) {
   try {
-    const task = profileRows("review_tasks").find(item => item.id === taskId);
+    const task = state.renderedReviewTasks.get(taskId);
     if (!task) throw new Error("Review task not found.");
-    await AimReadStore.markReviewTaskHard(task.id);
+    await AimReadStore.markReviewTaskHard(task.id, task);
     debugLog("review task marked hard", task.id);
     state.revealedReviewIds.delete(taskId);
     await loadState();
@@ -856,16 +868,20 @@ async function markReviewHard(taskId) {
     debugLog("review card updated", { taskId, action: "hard", stage: task.review_stage });
     setReviewStatus(`Hard. Kept ${task.review_stage} and rescheduled for tomorrow.`);
   } catch (error) {
-    console.error("[AimReaderTracker] mark hard failed", error);
+    if (error.code === "STALE_REVIEW") {
+      state.revealedReviewIds.delete(taskId);
+      await loadState();
+    }
+    renderReview();
     setReviewStatus(formatSaveError(error));
   }
 }
 
 async function markReviewAgain(taskId) {
   try {
-    const task = profileRows("review_tasks").find(item => item.id === taskId);
+    const task = state.renderedReviewTasks.get(taskId);
     if (!task) throw new Error("Review task not found.");
-    await AimReadStore.markReviewTaskAgain(task.id);
+    await AimReadStore.markReviewTaskAgain(task.id, task);
     debugLog("review task marked again", task.id);
     state.revealedReviewIds.delete(taskId);
     await loadState();
@@ -874,7 +890,11 @@ async function markReviewAgain(taskId) {
     debugLog("review card updated", { taskId, action: "again", stage: "D1" });
     setReviewStatus("Again. Moved to D1 for tomorrow.");
   } catch (error) {
-    console.error("[AimReaderTracker] mark again failed", error);
+    if (error.code === "STALE_REVIEW") {
+      state.revealedReviewIds.delete(taskId);
+      await loadState();
+    }
+    renderReview();
     setReviewStatus(formatSaveError(error));
   }
 }
@@ -898,10 +918,12 @@ function handleFriendsEpisodeSelectionChange() {
 
 async function saveFriendsRound(moveNext) {
   if (state.savingFriends) return;
-  let saveStarted = false;
+  state.savingFriends = true;
+  let saved = false;
   try {
     const payload = currentFriendsPayload();
-    const existing = findVideoDuplicate(payload);
+    setFriendsSaveButtonsDisabled(true);
+    const existing = findVideoDuplicate(payload, await AimReadStore.getData());
     if (existing) {
       debugLog("duplicate detected", existing);
       if (!confirm(`${payload.show_name} S${pad(payload.season)}E${pad(payload.episode)} Round ${payload.round} already exists. Add another separate session?`)) {
@@ -909,10 +931,8 @@ async function saveFriendsRound(moveNext) {
         return;
       }
     }
-    state.savingFriends = true;
-    saveStarted = true;
-    setFriendsSaveButtonsDisabled(true);
     const result = await AimReadStore.saveVideoSession({ ...payload, plugin_version: PLUGIN_VERSION });
+    saved = true;
     debugLog("Friends round saved", result);
     await loadState();
     const nextMessage = moveNext ? advanceFriendsForm(payload) : "";
@@ -923,12 +943,11 @@ async function saveFriendsRound(moveNext) {
     setFriendsStatus(moveNext ? nextMessage : "Saved Friends progress.");
   } catch (error) {
     console.error("[AimReaderTracker] Friends save failed", error);
-    setFriendsStatus(error?.message || "Friends save failed.");
+    setFriendsStatus(saved ? "Saved. Reopen Friends to check history. / 已保存，请重新打开 Friends 核对。" :
+      error?.message || "Friends save failed.");
   } finally {
-    if (saveStarted) {
-      state.savingFriends = false;
-      setFriendsSaveButtonsDisabled(false);
-    }
+    state.savingFriends = false;
+    setFriendsSaveButtonsDisabled(false);
   }
 }
 
@@ -962,9 +981,9 @@ function currentFriendsPayload() {
   };
 }
 
-function findVideoDuplicate(payload) {
-  const episodeKey = activeFriendsEpisodeKey(payload);
-  return profileRows("video_sessions").find(item =>
+function findVideoDuplicate(payload, data = state.data) {
+  const episodeKey = AimReadStore.friendsEpisodeKey({...payload, profile_id:AimReadStore.getActiveProfileId(data)});
+  return profileRows("video_sessions", data).find(item =>
     AimReadStore.friendsEpisodeKey(item) === episodeKey &&
     Number(item.round) === Number(payload.round)
   );
@@ -1219,25 +1238,116 @@ function downloadDiagnosticJson() {
   setAdvancedStatus("Diagnostic metadata downloaded.");
 }
 
+const settingSequence = {focus:0, recall:0};
+const settingVersion = {focus:0, recall:0};
+
+async function showCurrentSetting(key, sequence, receipt) {
+  const current = await AimReadStore.readSetting(key);
+  if (sequence !== settingSequence[key] || current.settings_revision < settingVersion[key]) return false;
+  if (receipt && (receipt.library_generation !== current.library_generation ||
+      receipt.settings_revision > current.settings_revision)) throw new Error("Setting unavailable");
+  settingVersion[key] = current.settings_revision;
+  state.settings[key] = current.value;
+  document.getElementById("setting-" + key).checked = current.value;
+  return true;
+}
+
 async function updateSetting(key, value) {
-  await AimReadStore.updateSetting(key, Boolean(value));
-  state.settings[key] = Boolean(value);
-  setAdvancedStatus("Setting saved. Refresh the page if the change is not visible yet.");
+  const sequence = ++settingSequence[key];
+  try {
+    const saved = await AimReadStore.updateSetting(key, Boolean(value));
+    if (sequence !== settingSequence[key] || !await showCurrentSetting(key, sequence, saved)) return;
+    setAdvancedStatus(state.settings[key] === Boolean(value) ?
+      "Setting confirmed. / 已核对设置。" : "Showing the current setting. / 已显示当前设置。");
+  } catch {
+    if (sequence !== settingSequence[key]) return;
+    try { await showCurrentSetting(key, sequence); }
+    catch { if (sequence === settingSequence[key]) document.getElementById("setting-" + key).checked = state.settings[key]; }
+    if (sequence === settingSequence[key]) setAdvancedStatus("Change not confirmed. Reopen to check. / 修改未确认，请重新打开核对。");
+    return;
+  }
   try {
     const tab = await getActiveTab();
-    if (tab?.id) await chrome.tabs.sendMessage(tab.id, { type: "AIMREAD_SET_SETTING", key, value: Boolean(value) });
-  } catch (error) {
-    console.warn("[AimReaderTracker] active page setting sync failed", error);
+    if (tab?.id) await chrome.tabs.sendMessage(tab.id, { type: "AIMREAD_SET_SETTING" });
+  } catch {
+    // The page may have closed. Local storage remains authoritative.
   }
+}
+
+function bindBackupControls() {
+  const open = document.getElementById("open-backup");
+  const tools = document.getElementById("backup-tools");
+  open.hidden = location.hash === "#backup";
+  tools.hidden = !open.hidden;
+  open.addEventListener("click", () => chrome.tabs.create({ url: chrome.runtime.getURL("popup.html") + "#backup" }));
+  if (tools.hidden) return;
+  tools.parentElement.prepend(tools);
+  const input = document.getElementById("backup-file");
+  const restore = document.getElementById("restore-empty");
+  const status = document.getElementById("backup-status");
+  let snapshot = null;
+  input.addEventListener("change", async () => {
+    snapshot = null;
+    restore.disabled = true;
+    const file = input.files[0];
+    if (!file) { status.textContent = "请选择自己的完整 JSON 备份。"; return; }
+    input.disabled = true;
+    status.textContent = "正在本机检查…";
+    try {
+      if (file.size > 48 * 1024 * 1024) throw new Error();
+      const backup = JSON.parse(await file.text());
+      const {counts: c, settings} = await AimReadStore.inspectBackup(backup);
+      const result = await chrome.runtime.sendMessage({type: "AIMREAD_CHECK_BACKUP", backup});
+      const info = `词卡 ${c.words} · 阅读 ${c.reading_sessions} · Friends ${c.video_sessions} · 复习 ${c.review_tasks}。`;
+      const note = settings ? "包含专注与回忆设置。" : "旧版文件不含设置和校验和。";
+      if (result?.ok) {
+        snapshot = backup;
+        restore.disabled = false;
+        status.textContent = info + note + "当前为空库，可恢复。";
+      } else if (result?.reason === "occupied") {
+        status.textContent = info + note + "当前已有数据、设置或写入日志，仅检查，未覆盖。";
+      } else throw new Error();
+    } catch {
+      status.textContent = "无法确认记录完整性或复习轮次。请保留原库和原始全量 JSON，未写入。";
+    } finally {
+      input.disabled = false;
+    }
+  });
+  restore.addEventListener("click", async event => {
+    if (!event.isTrusted || !snapshot || restore.disabled) return;
+    const backup = snapshot;
+    snapshot = null;
+    restore.disabled = true;
+    input.disabled = true;
+    status.textContent = "正在恢复并回读…";
+    try {
+      const result = await chrome.runtime.sendMessage({type: "AIMREAD_RESTORE_EMPTY", backup});
+      if (result?.ok) {
+        status.textContent = "已恢复并逐项核对。请关闭此页，刷新原文并重新打开学习面板。";
+        document.querySelectorAll("button, input, select, textarea").forEach(el => el.disabled = true);
+        state.restored = true;
+      } else if (result?.reason === "occupied") {
+        status.textContent = "目标已有内容，恢复已取消。";
+      } else throw new Error();
+    } catch {
+      status.textContent = "恢复未确认。请先检查本地诊断和剩余容量，勿重复导入。";
+    } finally {
+      input.value = "";
+      input.disabled = Boolean(state.restored);
+    }
+  });
 }
 
 async function exportCurrentJson() {
   debugLog("export started", "json");
-  const data = await AimReadStore.getData();
-  const backup = exportPayload(data);
-  downloadText(`aim-reader-learning-${AimReadStore.dateKey()}.json`, JSON.stringify(backup, null, 2), "application/json");
-  debugLog("export completed", "json");
-  setAdvancedStatus("JSON backup downloaded.");
+  try {
+    const {backup, restorable} = await AimReadStore.checkedBackup();
+    downloadText(`aim-reader-learning-${AimReadStore.dateKey()}.json`, JSON.stringify(backup, null, 2), "application/json");
+    setAdvancedStatus(restorable ? "Download requested. Check the saved file before relying on it."
+      : "Archive only. / 文件仅供留存，记录异常，不能自动恢复。");
+  } catch {
+    setAdvancedStatus("Backup unavailable. Check local diagnostics and try again.");
+  }
 }
 
 async function exportCsvFiles() {
@@ -1291,10 +1401,6 @@ async function clearTestData() {
   renderAll();
   await notifyActiveAimReaderDataRefresh();
   setAdvancedStatus(`Cleared ${cleared} test record(s).`);
-}
-
-function exportPayload(data) {
-  return AimReadStore.buildExportPayload(data);
 }
 
 function wordsCsvRows(rows) {
@@ -1445,9 +1551,9 @@ function sortByDueDate(a, b) {
   return new Date(a.review_due_date).getTime() - new Date(b.review_due_date).getTime();
 }
 
-function normalizeWordObject(data = {}, tab = {}) {
+function normalizeWordObject(data = {}) {
   const sentence = AimReadStore.normalizeText(data.sentence || data.original_sentence || "");
-  const sourceUrl = data.source_url || tab?.url || "";
+  const sourceUrl = data.source_url || "";
   return {
     word: AimReadStore.normalizeText(data.word || data.text || ""),
     expression: AimReadStore.normalizeText(data.expression || data.word || data.text || ""),
@@ -1458,7 +1564,7 @@ function normalizeWordObject(data = {}, tab = {}) {
     use_case: AimReadStore.normalizeText(data.use_case || data.meaning || ""),
     meaning: AimReadStore.normalizeText(data.meaning || data.use_case || ""),
     memory_level: data.memory_level || "",
-    source_title: bestSourceTitle(data.source_title, tab?.title, sourceUrl),
+    source_title: cleanSourceTitle(data.source_title),
     source_url: sourceUrl,
     note: data.note || ""
   };
@@ -1499,8 +1605,7 @@ function bestSourceTitle(dataTitle, tabTitle, sourceUrl) {
 }
 
 function displaySourceTitle(item = {}) {
-  const sourceUrl = item?.source_url || "";
-  const title = cleanSourceTitle(item?.source_title || "");
+  const {title, url: sourceUrl} = AimReadStore.cardSource(item);
   if (title && !isGenericSourceTitle(title, sourceUrl)) return title;
   return popupSourceHostname(sourceUrl) || title || "Untitled";
 }
@@ -1582,10 +1687,11 @@ async function getActiveTab() {
 function renderWordItem(item) {
   const created = formatDateTime(item.created_at);
   const sourceTitle = displaySourceTitle(item);
+  const {sentence} = AimReadStore.cardSource(item);
   return `
-    <li title="${escapeAttr(item.sentence || item.context || "")}">
+    <li title="${escapeAttr(sentence)}">
       <strong>${escapeHtml(item.word)}</strong>
-      <small>${escapeHtml(item.sentence || "No sentence captured.")}</small>
+      <small>${escapeHtml(sentence || "No sentence captured.")}</small>
       <em>${escapeHtml(sourceTitle)} ${created ? `| ${escapeHtml(created)}` : ""}</em>
     </li>
   `;

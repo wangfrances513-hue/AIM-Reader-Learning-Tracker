@@ -5,7 +5,7 @@
   const DEFAULT_PROFILE_ID = normalizeProfileId(CONFIG.defaultProfileId);
   const CURRENT_VERSION = 3;
   const EXPORT_FORMAT_VERSION = 4;
-  const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.2";
+  const PLUGIN_VERSION = CONFIG.pluginVersion || "1.3.6.3";
   const MUTATION_MESSAGE_TYPE = "AIMREAD_BROKER_MUTATION_V1";
   const LEGACY_VIDEO_SESSION_LOCATOR = Symbol("aimreadLegacyVideoSessionLocator");
   const FRIENDS_DELETE_FIELDS = Object.freeze({
@@ -48,7 +48,7 @@
         const normalized = normalizeWord(payload.normalized_word ?? existing.normalized_word ?? rawWord);
         const memoryLevel = normalizeMemoryLevel(payload.memory_level ?? existing.memory_level ?? "B");
         const itemType = payload.item_type || existing.item_type || (wordCount(rawWord) > 1 ? "expression" : "word");
-        const sourceUrl = payload.source_url || existing.source_url || "";
+        const sourceUrl = payload.source_url ?? existing.source_url ?? "";
         return {
           ...existing,
           ...payload,
@@ -66,7 +66,7 @@
           my_sentence: normalizeText(payload.my_sentence ?? existing.my_sentence ?? ""),
           sentence: normalizeText(payload.sentence ?? existing.sentence ?? ""),
           context: normalizeText(payload.context ?? existing.context ?? ""),
-          source_title: betterSourceTitle(existing.source_title, payload.source_title, sourceUrl),
+          source_title: cleanSourceTitle(payload.source_title ?? existing.source_title ?? ""),
           source_url: sourceUrl,
           note: payload.note ?? existing.note ?? "",
           review_status: payload.review_status || existing.review_status || "pending",
@@ -685,7 +685,7 @@
 
     if (existing && !isGenericSourceTitle(existing, sourceUrl)) return existing;
     if (incoming && !isGenericSourceTitle(incoming, sourceUrl)) return incoming;
-    return existing || incoming || sourceHostname(sourceUrl) || "";
+    return existing || incoming || "";
   }
 
   function normalizeWord(word) {
@@ -696,8 +696,15 @@
     return normalizeText(text).toLowerCase();
   }
 
-  function normalizeSourceKey(url) {
-    return normalizeText(url).toLowerCase();
+  function readingArticleKey(item) {
+    const url = String(item.source_url || "").trim();
+    if (url) {
+      // URL normalizes the host. Paths, query values and fragments can be case-sensitive.
+      try { return "url:" + new URL(url).href; }
+      catch { return "url:" + url; }
+    }
+    const id = normalizeText(item.article_id);
+    return id ? "article:" + id : "";
   }
 
   function normalizeReadingRound(value) {
@@ -910,9 +917,15 @@
   function repairDuplicateReviewTasks(data) {
     let changed = false;
     const activeByItem = new Map();
-    data.review_tasks.forEach(task => {
-      uniqueRecordIndex(data, "review_tasks", task.id, { profileId: getRecordProfileId(task) });
-    });
+    // Preserve strict ID equality, including ID types in older stores.
+    const byProfile = new Map();
+    for (const task of data.review_tasks) {
+      const profile = getRecordProfileId(task);
+      if (!byProfile.has(profile)) byProfile.set(profile, new Set());
+      const ids = byProfile.get(profile);
+      if (ids.has(task.id)) throw brokerError("AMBIGUOUS_TARGET", "Review Task identity is ambiguous.");
+      ids.add(task.id);
+    }
     data.review_tasks.forEach(task => {
       if (!task.item_id || !task.item_type || task.reviewed || task.archived) return;
       const key = `${getRecordProfileId(task)}:${task.item_type}:${task.item_id}`;
@@ -922,6 +935,8 @@
 
     activeByItem.forEach(tasks => {
       if (tasks.length < 2) return;
+      // Never choose a branch in uncertain learning history at startup.
+      if (tasks.some(isLearningReviewTask)) unknownReviewChain();
       const [keep, ...extras] = tasks.sort(compareReviewTaskPriority);
       extras.forEach(task => archiveReviewTask(task));
       changed = true;
@@ -953,6 +968,10 @@
       findItem(data, word.id, word.item_type || "word", getRecordProfileId(word));
       const hasTask = recordsForProfile(data, "review_tasks").some(task => task.item_id === word.id);
       if (hasTask) continue;
+      if (word.review_status !== "pending" || word.archived_at ||
+          word.review_schedule?.current_stage !== "D0" || word.review_schedule?.completed_stages?.length) {
+        unknownReviewChain();
+      }
       const firstStage = firstReviewStageForItem(word);
       if (!firstStage) continue;
       const task = createReviewTask(
@@ -1107,10 +1126,14 @@
       if (!COLLECTIONS.includes(payload.collection) || !isObject(payload.patch)) {
         throw brokerError("INVALID_PAYLOAD", "Record update payload is invalid.");
       }
+      if (payload.collection === "words" && ["review_schedule", "review_status", "archived_at",
+          "date", "daily_exposures", "created_at", "last_seen_at", "last_seen_date"]
+        .some(key => hasOwn(payload.patch, key))) unknownReviewChain();
       requireId(payload.id);
       return true;
     }
     if (operation === "DELETE_RECORD") {
+      if (payload.collection === "review_tasks") unknownReviewChain();
       if (!COLLECTIONS.includes(payload.collection) || (payload.options != null && !isObject(payload.options))) {
         throw brokerError("INVALID_PAYLOAD", "Record delete payload is invalid.");
       }
@@ -1135,6 +1158,38 @@
     const data = normalizeData(rawData);
     let result;
     let changed = true;
+    let verifyReview;
+
+    if (operation === "COMPLETE_REVIEW_TASK" ||
+        (operation === "UPDATE_RECORD" && payload.collection === "review_tasks")) {
+      const id = operation === "COMPLETE_REVIEW_TASK" ? payload.taskId : payload.id;
+      const index = uniqueRecordIndex(data, "review_tasks", id);
+      const task = data.review_tasks[index];
+      const item = task && findItem(data, task.item_id, task.item_type, getRecordProfileId(task));
+      const expected = payload.expected;
+      if (!task || !item || task.reviewed || task.archived ||
+          expected?.task !== reviewIdentity(task, collectionRows(rawData, "review_tasks")[index]) ||
+          expected.prompt !== reviewPrompt(item)) {
+        throw staleReview();
+      }
+      if (operation === "UPDATE_RECORD") {
+        const patch = payload.patch;
+        if (Object.keys(patch).some(key => !["review_due_date", "reviewed", "reviewed_at", "archived", "review_stage"].includes(key)) ||
+            patch.reviewed !== false || patch.reviewed_at !== "" || patch.archived !== false ||
+            (hasOwn(patch, "review_stage") && patch.review_stage !== "D1") ||
+            patch.review_due_date !== scheduleDate(dateKey(), STAGES[1])) unknownReviewChain();
+      }
+      const rows = collectionRows(rawData, "review_tasks").filter(row => row.item_id === item.id);
+      if (rows.some(row => !["word", "expression"].includes(row.item_type) ||
+          !backupTimestamp(row.created_at) || !backupDate(row.created_date) ||
+          !backupTimestamp(row.review_due_date) || stageIndex(row.review_stage) < 0)) unknownReviewChain();
+      verifyReview = () => checkBackupReviews({
+        words: [item], review_tasks: data.review_tasks.filter(row => row.item_id === item.id)
+      }, unknownReviewChain);
+      // Verify the whole chain in the serialized worker, before journaling.
+      // Materialize only the task being explicitly acted upon.
+      Object.assign(task, verifyReview());
+    }
 
     if (operation === "SAVE_WORD") result = saveWordInData(data, payload);
     else if (operation === "UPDATE_WORD_NOTE") result = updateRecordInData(data, "words", payload.id, { note: payload.note || "" });
@@ -1163,13 +1218,76 @@
       throw brokerError("INVALID_OPERATION", "Unsupported main-data mutation operation.");
     }
 
+    if (verifyReview) verifyReview();
     return { data, result, changed };
   }
 
+  // A client is pinned for its lifetime. A restore requires a new view,
+  // never a transparent refresh of the generation on an old draft.
+  let libraryContext;
+  let acquiringContext;
+
+  function staleLibrary() {
+    return brokerError("STALE_LIBRARY", "Library changed. Reload before saving. / 学习库已变化，请刷新后再操作。");
+  }
+
+  async function loadLibraryContext() {
+    const stored = await chrome.storage.local.get([STORE_KEY, RECOVERY_KEY]);
+    const data = stored[STORE_KEY];
+    const durable = data?.meta?.library_generation || stored[RECOVERY_KEY]?.library_generation;
+    if (durable) return { library_generation: durable, profile_id: getActiveProfileId(data) };
+    // Pre-generation stores and pristine profiles have no persistent ID.
+    // Only the worker may allocate the provisional ID shared by all views.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const reply = await chrome.runtime.sendMessage({type: "AIMREAD_LIBRARY_CONTEXT", unbound: true});
+        if (!reply?.ok || !reply.library_generation || !reply.profile_id) throw staleLibrary();
+        return {library_generation: reply.library_generation, profile_id: reply.profile_id};
+      } catch (error) {
+        if (attempt || error.code || /context invalidated/i.test(error.message)) throw error;
+      }
+    }
+  }
+
+  function getLibraryContext() {
+    if (!acquiringContext) acquiringContext = loadLibraryContext().then(context => {
+      libraryContext = Object.freeze(context);
+      return libraryContext;
+    }, error => {
+      acquiringContext = null;
+      throw error;
+    });
+    return acquiringContext;
+  }
+
+  async function readSetting(key) {
+    if (!["focus", "recall"].includes(key)) throw brokerError("INVALID_PAYLOAD");
+    const bound = libraryContext || await getLibraryContext();
+    const settingsKey = STORE_KEY + "Settings";
+    const stored = await chrome.storage.local.get([STORE_KEY, RECOVERY_KEY, settingsKey]);
+    const journal = stored[RECOVERY_KEY];
+    const data = stored[STORE_KEY];
+    if ((data?.meta?.library_generation && data.meta.library_generation !== bound.library_generation) ||
+        (journal?.library_generation && journal.library_generation !== bound.library_generation) ||
+        getActiveProfileId(data) !== bound.profile_id) throw staleLibrary();
+    const revision = journal?.settings_revisions?.[key] ?? 0;
+    if (!Number.isSafeInteger(revision) || revision < 0) throw brokerError("RECOVERY_AMBIGUOUS");
+    return { key, value: Boolean(stored[settingsKey]?.[key]), settings_revision: revision,
+      library_generation: bound.library_generation };
+  }
+
   async function getData() {
+    // The worker's reminder pass does not display cards or send mutations.
+    const worker = typeof ServiceWorkerGlobalScope !== "undefined" && globalThis instanceof ServiceWorkerGlobalScope;
+    const bound = worker ? null : libraryContext || await getLibraryContext();
     const result = await chrome.storage.local.get(STORE_KEY);
     const raw = result[STORE_KEY];
     const data = normalizeData(raw);
+    if (bound) {
+      if ((raw?.meta?.library_generation && raw.meta.library_generation !== bound.library_generation) ||
+          getActiveProfileId(data) !== bound.profile_id) throw staleLibrary();
+      rememberReviewCards(data, collectionRows(raw, "review_tasks"), bound);
+    }
     const rawVideoSessions = collectionRows(raw, "video_sessions");
     data.video_sessions.forEach((record, index) => {
       const rawRecord = rawVideoSessions[index];
@@ -1233,8 +1351,42 @@
     return normalized;
   }
 
+  // If the response channel closes twice, consult the same durable proof
+  // locally. This path never dispatches a new operation or writes any data.
+  async function confirmLostReply(operation, body, id, context) {
+    const digest = await backupChecksum([context.library_generation, id, context.profile_id, operation, body]);
+    const snapshot = await chrome.storage.local.get([STORE_KEY, RECOVERY_KEY]);
+    const data = snapshot[STORE_KEY], journal = snapshot[RECOVERY_KEY];
+    if (journal?.library_generation !== context.library_generation ||
+        (data?.meta?.library_generation && data.meta.library_generation !== context.library_generation) ||
+        getActiveProfileId(data) !== context.profile_id) return;
+    const last = data?.meta?.last_mutation_id === id;
+    if (last && data.meta.last_request_fingerprint !== digest) return;
+    const pending = journal.pending;
+    const recent = journal.recent?.find(row => row.mutation_id === id);
+    let receipt;
+    if (pending?.mutation_id === id) {
+      if (!last || pending.target_revision !== data.meta.storage_revision ||
+          pending.library_generation !== context.library_generation || pending.profile_id !== context.profile_id) return;
+      receipt = pending;
+    } else if (recent) {
+      if (recent.status !== "verified" || recent.revision > data?.meta?.storage_revision) return;
+      receipt = recent;
+    } else if (Object.hasOwn(journal.retired_receipts || {}, id)) {
+      receipt = journal.retired_receipts[id];
+    }
+    if (receipt?.fingerprint !== digest || receipt.result == null) return;
+    if (operation === "UPDATE_SETTING") return {...await readSetting(body.key), already_committed:true};
+    if (data?.meta?.library_generation !== context.library_generation) return;
+    return typeof receipt.result === "object" ? {...receipt.result, already_committed:true} : receipt.result;
+  }
+
   async function requestBrokerOperation(operation, payload = {}, options = {}) {
     const mutationId = options.mutationId || createMutationId();
+    // Capture actual message JSON before any asynchronous context lookup.
+    const body = JSON.parse(JSON.stringify(payload));
+    const context = libraryContext || await getLibraryContext();
+    if (options.library_generation != null && options.library_generation !== context.library_generation) throw staleLibrary();
     let response;
     let cause;
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -1243,9 +1395,13 @@
           type: MUTATION_MESSAGE_TYPE,
           operation,
           mutation_id: mutationId,
-          payload
+          ...context,
+          retry_only: attempt > 0,
+          payload: body
         });
         cause = null;
+        // Recheck a transient read once using the same ID before asking a person to retry.
+        if (attempt === 0 && (!response || response.error?.code === "READBACK_FAILED")) continue;
         break;
       } catch (error) {
         cause = error;
@@ -1253,10 +1409,10 @@
         if (attempt > 0 || message.includes("Extension context invalidated")) break;
       }
     }
-    if (cause) {
-      const error = new Error(String(cause?.message || "The background mutation broker is unavailable."));
-      error.code = "MUTATION_FAILED";
-      throw error;
+    if (cause || !response || response.error?.code === "READBACK_FAILED") {
+      const confirmed = await confirmLostReply(operation, body, mutationId, context).catch(() => undefined);
+      if (confirmed !== undefined) return confirmed;
+      throw brokerError("UNVERIFIED_RETRY", "Save unconfirmed. Check history before trying again. / 保存未确认，请先核对历史记录。");
     }
     if (response?.ok) return response.result;
     const error = new Error(response?.error?.message || "The requested change could not be saved.");
@@ -1514,14 +1670,32 @@
     const previous = data[collection][index];
     const nextPatch = typeof patch === "function" ? patch(previous) : patch;
     let ownedPayload = { ...previous, ...nextPatch, id, updated_at: nowIso() };
+    if (collection === "words" && !options.recapture) applyWordSourceEdit(previous, nextPatch, ownedPayload);
     if (["words", "reading_sessions", "video_sessions"].includes(collection)) {
       ownedPayload = attachProfileId(ownedPayload, getRecordProfileId(previous));
     } else if (collection === "review_tasks") {
       ownedPayload = attachProfileId(ownedPayload, getRecordProfileId(previous));
+      ownedPayload.updated_at = nextTaskVersion(previous);
       assertReviewTaskParentAgreement(data, ownedPayload);
     }
     const record = normalizeRecord(collection, ownedPayload, previous);
     data[collection][index] = record;
+    // Apply the same D0 rule as repairMissingD0 to this explicit level change
+    // only. Never repair unrelated records or create a second review cycle.
+    if (collection === "words" && previous.memory_level === "C" && firstReviewStageForItem(record) &&
+        !record.archived_at && !data.review_tasks.some(task => task.item_id === id)) {
+      createReviewTask(data, id, record.item_type, record.date, firstReviewStageForItem(record));
+    }
+    // Detached task copies also need a version that changes when the prompt is edited.
+    if (collection === "words" && (previous.created_at !== record.created_at || reviewPrompt(previous) !== reviewPrompt(record))) {
+      for (const task of data.review_tasks) {
+        if (task.item_id === id && !task.reviewed && !task.archived &&
+            task.item_type !== "article" && task.item_type !== "episode" &&
+            recordBelongsToProfile(task, getRecordProfileId(record))) {
+          task.updated_at = nextTaskVersion(task);
+        }
+      }
+    }
     if (collection === "review_tasks" && !record.reviewed && !record.archived) {
       archiveOpenReviewTasksForItem(data, record.item_id, record.item_type, record.id, getRecordProfileId(record));
     }
@@ -1665,7 +1839,9 @@
       activeTasks.slice(1).forEach(task => archiveReviewTask(task));
       return keep;
     }
-    return createRecordInData(data, "review_tasks", {
+    const root = stage.id === "D0";
+    if (!root && (!fallbackTask.cycle_id || fallbackTask.cycle_anchor !== createdDate)) unknownReviewChain();
+    const task = createRecordInData(data, "review_tasks", {
       item_id: itemId,
       item_type: itemType,
       created_date: createdDate,
@@ -1675,6 +1851,11 @@
       reviewed_at: "",
       archived: false,
       profile_id: profileId
+    });
+    return Object.assign(task, {
+      cycle_id: root ? task.id : fallbackTask.cycle_id,
+      cycle_anchor: createdDate,
+      predecessor_task_id: root ? null : fallbackTask.id
     });
   }
 
@@ -1697,26 +1878,80 @@
     });
   }
 
-  function wordDuplicateKey(payload = {}) {
-    const expression = normalizeWord(payload.expression || payload.word || payload.text || "");
-    const sentence = normalizeSentenceKey(payload.original_sentence || payload.sentence || payload.context || "");
-    const sourceUrl = normalizeSourceKey(payload.source_url || "");
-    return { expression, sentence, sourceUrl };
+  // A task is a scheduling record. Never use an older task snapshot to fill
+  // fields the user may have explicitly removed from the owning word.
+  function cardSource(item) {
+    return {
+      sentence: normalizeText(item?.original_sentence || item?.source_sentence || item?.sentence || item?.context),
+      title: cleanSourceTitle(item?.source_title || item?.article_title || item?.title),
+      url: normalizeText(item?.source_url || item?.article_url || item?.url)
+    };
   }
 
-  function wordRecordDuplicateKey(item = {}) {
-    const expression = normalizeWord(item.expression || item.word || item.text || "");
-    const sentence = normalizeSentenceKey(item.original_sentence || item.sentence || item.context || "");
-    const sourceUrl = normalizeSourceKey(item.source_url || "");
-    return { expression, sentence, sourceUrl };
+  function applyWordSourceEdit(previous, patch, next) {
+    const source = cardSource(previous);
+    const sentence = patch.original_sentence ?? patch.sentence;
+    // A note-only edit can submit the same sentence. Keep any longer context.
+    if (sentence != null && normalizeText(sentence) !== source.sentence) {
+      next.original_sentence = next.sentence = next.context = normalizeText(sentence);
+      if (hasOwn(previous, "source_sentence")) next.source_sentence = next.original_sentence;
+    }
+    for (const [field, value, aliases] of [
+      ["source_title", source.title, ["article_title", "title"]],
+      ["source_url", source.url, ["article_url", "url"]]
+    ]) {
+      if (!hasOwn(patch, field) || next[field] === value) continue;
+      for (const alias of aliases) {
+        if (hasOwn(previous, alias)) next[alias] = next[field];
+      }
+    }
   }
 
-  function isDuplicateWordRecord(item, key) {
-    const existing = wordRecordDuplicateKey(item);
-    if (!key.expression || existing.expression !== key.expression) return false;
-    if (key.sentence && existing.sentence) return existing.sentence === key.sentence;
-    if (key.sourceUrl && existing.sourceUrl) return existing.sourceUrl === key.sourceUrl;
-    return true;
+  // Preserve due order and real history. Displayed text, including a source
+  // sentence or URL, is editable and never identifies a scheduled card.
+  function distinctReviewTasks(tasks) {
+    const ids = new Set(), openParents = new Set();
+    return (Array.isArray(tasks) ? tasks : []).filter(task => {
+      if (!task?.id) return false;
+      const profile = getRecordProfileId(task);
+      const id = JSON.stringify([profile, task.id]);
+      if (ids.has(id)) return false;
+      ids.add(id);
+      if (!task.reviewed && !task.archived && task.item_id) {
+        const parent = JSON.stringify([profile, task.item_id]);
+        if (openParents.has(parent)) return false;
+        openParents.add(parent);
+      }
+      return true;
+    });
+  }
+
+  function wordDuplicateKey(item = {}) {
+    const source = cardSource(item);
+    return {
+      expression: normalizeWord(item.expression || item.word || item.text),
+      sentence: normalizeSentenceKey(source.sentence),
+      sourceUrl: source.url,
+      titleOnly: source.url ? "" : source.title
+    };
+  }
+
+  function findDuplicateWord(data, key) {
+    const exact = [], missingSentence = [];
+    const profile = getActiveProfileId(data);
+    for (const item of data.words) {
+      if (!recordBelongsToProfile(item, profile)) continue;
+      const existing = wordDuplicateKey(item);
+      if (!key.expression || existing.expression !== key.expression ||
+          existing.sourceUrl !== key.sourceUrl || existing.titleOnly !== key.titleOnly) continue;
+      if (existing.sentence === key.sentence) exact.push(item);
+      else if (!key.sentence || !existing.sentence) missingSentence.push(item);
+    }
+    // Preserve the existing unique missing-sentence match. Never silently
+    // choose between separately edited cards that now look identical.
+    const matches = exact.length ? exact : missingSentence;
+    if (matches.length > 1) throw brokerError("AMBIGUOUS_TARGET", "Multiple cards match this source.");
+    return matches[0];
   }
 
   function archiveItemIfComplete(data, itemId, itemType, profileId = "") {
@@ -1732,33 +1967,41 @@
       const date = payload.date || dateKey();
       const rawWord = normalizeText(payload.word || payload.text || "");
       if (!rawWord) throw new Error("No word or phrase to save.");
-      const normalized = normalizeWord(rawWord);
       const duplicateKey = wordDuplicateKey({ ...payload, word: rawWord });
-      const activeProfileId = getActiveProfileId(data);
-      const duplicate = data.words.find(item =>
-        recordBelongsToProfile(item, activeProfileId) && isDuplicateWordRecord(item, duplicateKey)
-      );
+      const duplicate = findDuplicateWord(data, duplicateKey);
       if (duplicate) {
-        const mergedSourceUrl = betterSourceUrl(duplicate.source_url, payload.source_url);
+        // A new encounter overwrites last_seen_at and can turn a unique
+        // legacy date into an ambiguous one. Preserve only proven Again
+        // roots in this same user-initiated transaction, never on read.
+        const history = data.review_tasks.filter(t => t.item_id === duplicate.id);
+        if (history.length > 1 && history.some(t => t.review_stage === "D1" && !hasOwn(t, "cycle_id"))) {
+          const roots = [];
+          checkBackupReviews({words:[duplicate], review_tasks:history}, unknownReviewChain, roots);
+          for (const row of roots) Object.assign(row, {
+            cycle_id: row.id, cycle_anchor: row.created_date, predecessor_task_id: null
+          });
+        }
+        const previousSource = cardSource(duplicate);
+        const mergedSourceUrl = betterSourceUrl(previousSource.url, payload.source_url);
         const item = updateRecordInData(data, "words", duplicate.id, {
           count: (duplicate.count || 1) + 1,
           expression: payload.expression || duplicate.expression || rawWord,
           sentence: duplicate.sentence || payload.sentence || "",
           context: duplicate.context || payload.context || "",
-          source_title: betterSourceTitle(duplicate.source_title, payload.source_title, mergedSourceUrl),
+          source_title: betterSourceTitle(previousSource.title, payload.source_title, mergedSourceUrl),
           source_url: mergedSourceUrl,
           memory_level: payload.memory_level || duplicate.memory_level,
           meaning: payload.meaning || duplicate.meaning || "",
           use_case: payload.use_case || duplicate.use_case || "",
           hint: payload.hint || duplicate.hint || "",
-          original_sentence: payload.original_sentence || duplicate.original_sentence || payload.sentence || "",
+          original_sentence: previousSource.sentence || payload.original_sentence || payload.sentence || "",
           my_sentence: payload.my_sentence || duplicate.my_sentence || "",
           note: payload.note || duplicate.note || "",
           daily_exposures: incrementDailyExposureMap(duplicate.daily_exposures, date),
           last_seen_date: date,
           last_seen_at: nowIso(),
           plugin_version: payload.plugin_version || duplicate.plugin_version || PLUGIN_VERSION
-        });
+        }, { recapture: true });
         const firstStage = firstReviewStageForItem(item);
         const hasOpenTask = data.review_tasks.some(task =>
           task.item_id === item.id &&
@@ -1767,7 +2010,7 @@
           !task.archived
         );
         if (firstStage && !hasOpenTask) createReviewTask(data, item.id, item.item_type, date, firstStage);
-        log("duplicate save blocked", { id: item.id, expression: duplicateKey.expression, original_sentence: duplicateKey.sentence });
+        log("duplicate save blocked", { id: item.id });
         return { item, duplicate: true };
       }
 
@@ -1810,9 +2053,36 @@
     return requestBrokerOperation("DELETE_WORD", { id });
   }
 
+  function rebaseManualReadingProgress(data, record) {
+    if (record.progress_percent_source !== "manual") return;
+    const end = normalizeProgressPercent(record.progress_percent);
+    if (end === null) return;
+
+    // A tab may have computed these fields before a different tab committed.
+    // The serialized worker owns the watermark across dates and reading rounds.
+    const key = readingArticleKey(record);
+    let previous = 0;
+    if (key) {
+      for (const row of recordsForProfile(data, "reading_sessions")) {
+        if (row.archived_at || readingArticleKey(row) !== key) continue;
+        previous = Math.max(previous, normalizeProgressPercent(row.progress_max_percent) ?? 0,
+          normalizeProgressPercent(row.progress_percent) ?? 0, normalizeProgressPercent(row.last_position_percent) ?? 0);
+      }
+    }
+    const start = Math.min(end, previous);
+    const total = nonNegativeNumber(record.total_words || record.article_total_words || record.word_count);
+    const words = Math.round(total * (end - start) / 100);
+    Object.assign(record, {
+      start_percent: start, end_percent: end, progress_max_percent: Math.max(previous, end), last_position_percent: end,
+      exposure_start_percent: start, exposure_end_percent: end,
+      new_progress_words: words, words_read_estimated: words, exposure_words_estimated: words
+    });
+  }
+
   function saveReadingSessionInData(data, payload) {
       const date = payload.date || dateKey();
       const record = { ...payload, date, reading_round: normalizeReadingRound(payload.reading_round || "") };
+      rebaseManualReadingProgress(data, record);
       const wordCountValue = nonNegativeNumber(firstFiniteNumber(record.exposure_words, record.word_count) ?? 0);
       const readingTime = durationMinutesFromRecord(record, {}, Math.max(1, Math.round(wordCountValue / 180)));
       const newProgressWords = firstFiniteNumber(record.new_progress_words, record.words_read_estimated) ?? 0;
@@ -1855,6 +2125,9 @@
       const item = assertReviewTaskParentAgreement(data, task);
       updateRecordInData(data, "review_tasks", task.id, {
         reviewed: true,
+        // Keep the decision on the graded row. Both memory_level and
+        // archived_at on the parent describe only its latest state.
+        graded_memory_level: item.memory_level,
         reviewed_at: nowIso(),
         archived: true
       }, { profileId: taskProfileId });
@@ -1883,34 +2156,89 @@
       return task;
   }
 
-  async function completeReviewTask(taskId) {
-    return requestBrokerOperation("COMPLETE_REVIEW_TASK", { taskId });
+  // Bind the normalized card the reader actually saw. The transient snapshot
+  // stays outside the task. Unrelated library edits do not change the card.
+  const reviewCards = new WeakMap();
+  const promptFields = [
+    "item_type", "word", "expression", "normalized_word", "memory_level", "hint",
+    "translation", "meaning", "use_case", "english_definition", "definition", "note",
+    "original_sentence", "source_sentence", "sentence", "context", "my_sentence",
+    "source_title", "source_url", "article_title", "article_url", "title", "url",
+    "episode_title", "show_name", "exposure_count", "encounter_count", "encounters",
+    "count", "date", "review_status", "archived_at"
+  ];
+
+  function reviewPrompt(item) {
+    return JSON.stringify([...promptFields.map(field => item[field]),
+      item.review_schedule?.current_stage, item.review_schedule?.completed_stages]);
   }
 
-  async function markReviewTaskHard(taskId) {
-    const task = await getRecord("review_tasks", taskId);
-    if (!task) throw new Error("Review task not found.");
+  function reviewIdentity(task, raw) {
+    // Missing legacy timestamps are synthesized on each read. Compare only
+    // persisted versions and include legacy details stored directly on tasks.
+    return JSON.stringify([task.id, getRecordProfileId(task), task.item_id, task.item_type,
+      task.created_date, task.review_stage, task.review_due_date, task.stage,
+      task.reviewed, task.archived, raw?.updated_at, reviewPrompt(task),
+      task.cycle_id, task.cycle_anchor, task.predecessor_task_id]);
+  }
+
+  function nextTaskVersion(task) {
+    // Two edits, or a pair of Hard grades, can share the same clock tick.
+    return new Date(Math.max(Date.now(), (Date.parse(task.updated_at) || 0) + 1)).toISOString();
+  }
+
+  function rememberReviewCards(data, rawTasks, bound) {
+    const words = new Map(recordsForProfile(data, "words").map(item => [item.id, item]));
+    const profile = getActiveProfileId(data);
+    data.review_tasks.forEach((task, index) => {
+      if (task.archived || task.reviewed || !recordBelongsToProfile(task, profile)) return;
+      if (task.item_type === "article" || task.item_type === "episode") return;
+      const item = words.get(task.item_id);
+      if (item) reviewCards.set(task, { ...bound, task: reviewIdentity(task, rawTasks[index]), prompt: reviewPrompt(item) });
+    });
+  }
+
+  function staleReview() {
+    return brokerError("STALE_REVIEW", "Review changed. Check the current card. / 卡片已变化，请重新核对。");
+  }
+
+  async function reviewSnapshot(taskId, shown) {
+    // An untracked detached copy cannot prove which library displayed it.
+    // Only the ID-only API intentionally resolves a fresh card.
+    const task = shown || await getRecord("review_tasks", taskId);
+    const expected = reviewCards.get(task);
+    if (!expected || task.id !== taskId || expected.library_generation !== libraryContext?.library_generation) {
+      throw staleReview();
+    }
+    return expected;
+  }
+
+  async function completeReviewTask(taskId, shown) {
+    const expected = await reviewSnapshot(taskId, shown);
+    return requestBrokerOperation("COMPLETE_REVIEW_TASK", { taskId, expected });
+  }
+
+  async function markReviewTaskHard(taskId, shown) {
+    const expected = await reviewSnapshot(taskId, shown);
     const tomorrow = STAGES.find(stage => stage.id === "D1") || STAGES[0];
-    return updateRecord("review_tasks", task.id, {
-      review_stage: task.review_stage,
+    return requestBrokerOperation("UPDATE_RECORD", { collection: "review_tasks", id: taskId, expected, patch: {
       review_due_date: scheduleDate(dateKey(), tomorrow),
       reviewed: false,
       reviewed_at: "",
       archived: false
-    });
+    } });
   }
 
-  async function markReviewTaskAgain(taskId) {
-    const task = await getRecord("review_tasks", taskId);
-    if (!task) throw new Error("Review task not found.");
+  async function markReviewTaskAgain(taskId, shown) {
+    const expected = await reviewSnapshot(taskId, shown);
     const tomorrow = STAGES.find(stage => stage.id === "D1") || STAGES[0];
-    return updateRecord("review_tasks", task.id, {
+    return requestBrokerOperation("UPDATE_RECORD", { collection: "review_tasks", id: taskId, expected, patch: {
       review_stage: "D1",
       review_due_date: scheduleDate(dateKey(), tomorrow),
       reviewed: false,
       reviewed_at: "",
       archived: false
-    });
+    } });
   }
 
   function findItem(data, itemId, itemType, profileId = "") {
@@ -1965,14 +2293,12 @@
   }
 
   function readingSourceIdentity(item) {
-    return normalizeText(
-      normalizeSourceKey(item.source_url || "") ||
-      item.article_id ||
-      item.episode_id ||
-      item.source_title ||
-      item.id ||
-      ""
-    ).toLowerCase();
+    const key = readingArticleKey(item);
+    if (key) return key;
+    if (item.article_total_words_source === "manual" || item.progress_percent_source === "manual") {
+      return item.id ? "session:" + item.id : "";
+    }
+    return normalizeText(item.episode_id || item.source_title || item.id || "").toLowerCase();
   }
 
   function readingInterval(item) {
@@ -2008,7 +2334,10 @@
   }
 
   function statsForDate(data, date = dateKey()) {
-    const normalized = normalizeData(data);
+    return statsForNormalizedDate(normalizeData(data), date);
+  }
+
+  function statsForNormalizedDate(normalized, date) {
     const words = recordsForProfile(normalized, "words");
     const readingSessions = recordsForProfile(normalized, "reading_sessions");
     const videoSessions = recordsForProfile(normalized, "video_sessions");
@@ -2068,7 +2397,8 @@
       .reduce((sum, item) => sum + nonNegativeNumber(item.duration_minutes), 0);
   }
 
-  function buildDailyStats(data) {
+  function buildDailyStats(raw) {
+    const data = normalizeData(raw);
     const words = recordsForProfile(data, "words");
     const readingSessions = recordsForProfile(data, "reading_sessions");
     const videoSessions = recordsForProfile(data, "video_sessions");
@@ -2097,7 +2427,7 @@
         const existing = existingByDate.get(date);
         const payload = {
           ...(existing || {}),
-          ...statsForDate(data, date)
+          ...statsForNormalizedDate(data, date)
         };
         if (existing) {
           if (Object.prototype.hasOwnProperty.call(existing, "id")) payload.id = existing.id;
@@ -2409,6 +2739,363 @@
     };
   }
 
+  // Stable comparison across Chrome messages and storage, which can reorder object keys.
+  function stableJson(value) {
+    return JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
+  }
+
+  async function backupChecksum(snapshot) {
+    const bytes = new TextEncoder().encode(stableJson(snapshot));
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function currentBackup() {
+    const settingsKey = STORE_KEY + "Settings";
+    const stored = await chrome.storage.local.get([STORE_KEY, settingsKey, RECOVERY_KEY]);
+    const journal = stored[RECOVERY_KEY];
+    const rejected = journal?.state === "failed" &&
+      ["QUOTA_EXCEEDED", "STORAGE_WRITE_FAILED"].includes(journal.last_error?.code);
+    if (journal?.pending || (journal && journal.state !== "idle" && !rejected)) throw new Error("Check pending writes.");
+    const settings = stored[settingsKey] || {};
+    const snapshot = {
+      ...buildExportPayload(stored[STORE_KEY]),
+      // Preserve missing chain fields for inspection instead of supplying today's defaults.
+      review_tasks: collectionRows(stored[STORE_KEY], "review_tasks"),
+      settings: { focus: Boolean(settings.focus), recall: Boolean(settings.recall) }
+    };
+    return { ...snapshot, checksum: await backupChecksum(snapshot) };
+  }
+
+  async function checkedBackup() {
+    const backup = await currentBackup();
+    try {
+      await inspectBackup(backup);
+      return {backup, restorable: true};
+    } catch (error) {
+      return {backup, restorable: false, reason: error?.code === "REVIEW_CHAIN_UNKNOWN" ? "review_chain_unknown" : "invalid"};
+    }
+  }
+
+  // Date.parse alone rolls impossible dates into the next month. Require the
+  // original calendar and clock fields to be valid before any normalization.
+  function backupDate(value) {
+    return typeof value === "string" && isValidLocalDateKey(value);
+  }
+
+  function backupTimestamp(value) {
+    return typeof value === "string" && backupDate(value.slice(0, 10)) &&
+      normalizeOptionalTimestamp(value) === value;
+  }
+
+  function checkBackupRecords(data, invalid) {
+    for (const collection of ["profiles", ...COLLECTIONS]) {
+      for (const row of data[collection]) {
+        if (!backupTimestamp(row.updated_at) ||
+            (collection !== "daily_stats" && !backupTimestamp(row.created_at)) ||
+            (hasOwn(row, "date") && !backupDate(row.date)) ||
+            (hasOwn(row, "profile_id") && row.profile_id !== getRecordProfileId(row))) invalid();
+        if (["words", "reading_sessions", "video_sessions"].includes(collection) &&
+            (!["pending", "reviewing", "archived"].includes(row.review_status) ||
+             (row.archived_at !== "" && !backupTimestamp(row.archived_at)) ||
+             (row.review_status === "archived" && !row.archived_at))) invalid();
+      }
+    }
+    if (!data.profiles.some(row => row.id === data.active_profile_id && row.status === "active")) invalid();
+    for (const row of data.reading_sessions) {
+      if (!backupDate(row.date) || row.date_key !== row.date ||
+          !["completed", "partial", "planned"].includes(row.completion_status) ||
+          typeof row.source_url !== "string" ||
+          ["reading_started_at", "reading_ended_at"].some(k => hasOwn(row, k) && !backupTimestamp(row[k]))) invalid();
+    }
+    for (const row of data.video_sessions) {
+      // Historical Friends rows may lack round, mode, date or clock fields.
+      // Validate all supplied fields by the same rules used for a new save.
+      validateBrokerOperation("SAVE_VIDEO_SESSION", row);
+      // The 1.3.6.2 save path preserved round as entered, including numeric
+      // strings. Do not coerce booleans or arrays to an episode/round.
+      if (!Number.isSafeInteger(row.season) || !Number.isSafeInteger(row.episode) || !friendsEpisodeKey(row) ||
+          (hasOwn(row, "round") && !(Number.isSafeInteger(row.round) ||
+            (typeof row.round === "string" && /^\d+$/.test(row.round) && Number.isSafeInteger(Number(row.round))))) ||
+          (hasOwn(row, "study_time") && typeof row.study_time !== "string") ||
+          typeof row.notes !== "string" || typeof row.speed !== "string" || !row.speed.trim() ||
+          Object.values(FRIENDS_DELETE_FIELDS).some(k => hasOwn(row, k) && typeof row[k] !== "boolean")) invalid();
+    }
+    const days = new Set(data.daily_stats.map(row => row.date));
+    if (days.size !== data.daily_stats.length || !data.daily_stats.every(row => backupDate(row.date))) invalid();
+    for (const collection of ["words", "reading_sessions", "video_sessions"]) {
+      if (data[collection].some(row => row.date && recordBelongsToProfile(row, data.active_profile_id) &&
+          !days.has(row.date))) invalid();
+    }
+  }
+
+  // V4 records the origin as a civil date and due as an instant, without
+  // the source time zone. Compare possible wall clocks, never the importing
+  // computer's local day. Current civil offsets span UTC-12 through UTC+14.
+  function checkReviewTimeline(task, hasPrevious, invalid) {
+    const minute = 60000, day = 1440 * minute;
+    const origin = Date.parse(task.created_date + "T00:00:00Z");
+    const due = Date.parse(task.review_due_date);
+    const created = Date.parse(task.created_at);
+    const updated = Date.parse(task.updated_at);
+    const last = task.reviewed ? Date.parse(task.reviewed_at) : updated;
+    if (last < created || updated < last || due < origin - 14 * 60 * minute || due % minute !== 0) invalid();
+
+    const index = stageIndex(task.review_stage);
+    const stage = STAGES[index];
+    const clock = s => (s.hour * 60 + s.minute) * minute;
+    const nominal = origin + stage.offsetDays * day + clock(stage);
+    const offset = (nominal - due) / minute;
+    const scheduled = offset >= -720 && offset <= 840 && offset % 15 === 0;
+    // Good always retains the cycle origin. Again can turn even the initial
+    // D0 into a D1 without a completed D0. No action skips directly to D3+.
+    if (index > 1 && !hasPrevious) invalid();
+    if (scheduled && (index === 0 || hasPrevious)) return;
+
+    // Hard keeps the stage and Again changes it to D1. Both set tomorrow's
+    // local D1 clock. A later edit can move updated_at beyond the action.
+    // The original offset and any daylight change are not recorded.
+    const tomorrow = STAGES.find(s => s.id === "D1");
+    const firstDay = Math.floor((created - 12 * 60 * minute) / day) * day;
+    const lastDay = Math.floor((last + 14 * 60 * minute) / day) * day;
+    const localDue = due - clock(tomorrow);
+    for (let zone = -720; zone <= 840; zone += 15) {
+      const actionDate = localDue + zone * minute - tomorrow.offsetDays * day;
+      if (actionDate % day !== 0 || actionDate < firstDay || actionDate > lastDay) continue;
+      // The action must fit the local day before this due time. Allow for
+      // seasonal UTC offset transitions rather than requiring 24 hours.
+      if (last >= due - clock(tomorrow) - day - 2 * 3600000 &&
+          created < due - clock(tomorrow) + 2 * 3600000) return;
+    }
+    invalid();
+  }
+
+  function unknownReviewChain() {
+    throw brokerError("REVIEW_CHAIN_UNKNOWN",
+      "Review history is unclear. Keep the original data. / 无法确认复习轮次，原记录未变。");
+  }
+
+  // A stable v4 recapture creates a fresh task in the capture transaction.
+  // Again can turn this D0 into D1 before any Good, replacing its due clock.
+  // An earlier cycle's unused exposures cannot witness this new capture.
+  function checkRecaptures(word, roots, starts, invalid) {
+    const latest = Date.parse(word.last_seen_at);
+    const lastRoot = roots[roots.length - 1];
+    if (latest <= Date.parse(lastRoot.created_at)) {
+      if (word.last_seen_date !== lastRoot.created_date) invalid();
+    } else {
+      // Reserve the later encounter. It cannot also have created a task.
+      const day = word.last_seen_date;
+      const used = (starts.get(day) || 0) + 1;
+      if (used > word.daily_exposures[day]) invalid();
+      starts.set(day, used);
+    }
+    for (const root of roots) {
+      // Explicit links commit the supplied study date. Old exports lack
+      // these links and the source zone. Accept the last capture as direct
+      // evidence only while no newer exposure has replaced it.
+      if (hasOwn(root, "cycle_id") || (root === lastRoot && latest <= Date.parse(root.created_at))) continue;
+      const stamp = Date.parse(root.created_at);
+      const days = new Set([-12, 0, 14].map(hours =>
+        new Date(stamp + hours * 3600000).toISOString().slice(0, 10)));
+      if (!days.has(root.created_date)) invalid();
+      // At a date boundary a legacy D1 without a D0 Good may have several
+      // possible capture days. Refuse to choose among unaccounted exposures.
+      if (root.review_stage === "D1") {
+        for (const day of days) {
+          if (day !== root.created_date && word.daily_exposures[day] > (starts.get(day) || 0)) invalid();
+        }
+      }
+    }
+  }
+
+  // createRecordInData appends tasks. Updates replace rows in place and v4
+  // preserves this order, even when two actions share a millisecond. Replay
+  // the per-word stream. A date or a previously completed stage is not an ID.
+  function reviewLineage(word, tasks, invalid, verifiedRoots) {
+    const starts = new Map(), recaptures = [];
+    const stages = new Set();
+    const archivedAt = Date.parse(word.archived_at);
+    let root, previous, link, terminal;
+    let scheduled = "D0";
+    for (let i = 0; i < tasks.length; ++i) {
+      const task = tasks[i], next = tasks[i + 1];
+      const created = Date.parse(task.created_at);
+      const prior = tasks[i - 1];
+      if ((prior && (!prior.reviewed || Date.parse(prior.reviewed_at) > created)) ||
+          (!task.reviewed && task.archived)) invalid();
+      if (!previous) {
+        root = task;
+        const count = (starts.get(root.created_date) || 0) + 1;
+        starts.set(root.created_date, count);
+        if (count > (word.daily_exposures[root.created_date] || (root.created_date === word.date ? 1 : 0))) invalid();
+        if (prior) {
+          if (Date.parse(word.last_seen_at) < Date.parse(prior.reviewed_at)) invalid();
+          recaptures.push(root);
+        }
+      }
+      const expected = previous ? STAGES[stageIndex(previous.review_stage) + 1]?.id : "D0";
+      if (!expected || (task.review_stage !== expected && task.review_stage !== "D1") ||
+          task.created_date !== root.created_date) invalid();
+      link = { cycle_id: root.id, cycle_anchor: root.created_date, predecessor_task_id: previous?.id ?? null };
+      const fields = Object.keys(link);
+      if (fields.some(k => hasOwn(task, k)) && fields.some(k => task[k] !== link[k])) invalid();
+      checkReviewTimeline(task, Boolean(previous) && task.review_stage === expected, invalid);
+
+      const recordedLevel = hasOwn(task, "graded_memory_level");
+      if (recordedLevel && (!task.reviewed || !["A", "B", "C"].includes(task.graded_memory_level))) invalid();
+      if (!task.reviewed) {
+        const status = previous ? "reviewing" : terminal ? "archived" : "pending";
+        if (word.review_status !== status) invalid();
+        break;
+      }
+      // D14 and a Good on C both end their own cycle. For older rows, a
+      // reviewed task followed by a fresh D0 or explicit root cannot have
+      // produced that row as a successor. Validate its capture separately.
+      // The parent's sole archive timestamp witnesses only the last closure.
+      // An old D0 can become D1 before its first Good. The old format
+      // has neither per-grade levels nor a transaction ID. A C closure
+      // can be witnessed by the last archive *between* the two actions,
+      // even for a recapture with the same date. Earlier closures may
+      // instead be forced by a change of anchor. A successor of Good
+      // cannot change that anchor. Independently check every proposed
+      // root against the dated captures below, including terminal D1s.
+      const separateCapture = !recordedLevel && next?.review_stage === "D1" &&
+        !hasOwn(next, "cycle_id") && (
+          (archivedAt >= Date.parse(task.reviewed_at) && archivedAt < Date.parse(next.created_at)) ||
+          (next.created_date !== task.created_date && next.reviewed &&
+           Date.parse(next.created_at) > Date.parse(task.reviewed_at)) ||
+          new Date(Date.parse(next.created_at) - 12 * 3600000).toISOString().slice(0, 10) >
+          new Date(Date.parse(task.reviewed_at) + 14 * 3600000).toISOString().slice(0, 10)
+        );
+      const legacyEnd = !recordedLevel && (!next || next.review_stage === "D0" ||
+        next.cycle_id === next.id || (!next.reviewed && word.review_status === "archived") ||
+        (next.review_stage === "D1" && (separateCapture ||
+          !word.review_schedule.completed_stages.includes(task.review_stage))));
+      if (task.review_stage === "D14" || task.graded_memory_level === "C" || legacyEnd) {
+        terminal = i + 1;
+        previous = null;
+      } else {
+        if (!next) invalid();
+        stages.add(task.review_stage);
+        scheduled = STAGES[stageIndex(task.review_stage) + 1].id;
+        previous = task;
+      }
+    }
+    if (recaptures.length) checkRecaptures(word, recaptures, starts, invalid);
+    if (Boolean(terminal) !== Boolean(word.archived_at) ||
+        (terminal && !(archivedAt >= Date.parse(tasks[terminal - 1].reviewed_at))) ||
+        (terminal && tasks[terminal] && archivedAt > Date.parse(tasks[terminal].created_at)) ||
+        (terminal === tasks.length && word.review_status !== "archived") ||
+        word.review_schedule.current_stage !== scheduled ||
+        stages.size !== word.review_schedule.completed_stages.length ||
+        word.review_schedule.completed_stages.some(stage => !stages.has(stage))) invalid();
+    if (verifiedRoots) for (const row of recaptures) {
+      if (row.review_stage === "D1" && !hasOwn(row, "cycle_id")) verifiedRoots.push(row);
+    }
+    return link;
+  }
+
+  function checkBackupReviews(data, invalid, verifiedRoots) {
+    const words = new Map(data.words.map(word => [word.id, word]));
+    const streams = new Map();
+    const ids = new Set();
+    let link;
+    const completed = new Map();
+    const active = new Map();
+    for (const task of data.review_tasks) {
+      if (ids.has(task.id) || !isAcceptableNewId(task.id) || normalizeText(task.id) !== task.id ||
+          !backupTimestamp(task.created_at) || !backupTimestamp(task.updated_at) ||
+          stageIndex(task.review_stage) < 0 ||
+          !["word", "expression", "article", "episode"].includes(task.item_type) ||
+          !backupDate(task.created_date) || !backupTimestamp(task.review_due_date) ||
+          typeof task.reviewed !== "boolean" || typeof task.archived !== "boolean" ||
+          (task.reviewed ? !task.archived || !backupTimestamp(task.reviewed_at) : task.reviewed_at !== "")) invalid();
+      ids.add(task.id);
+      if (!isProgressReviewTask(task)) {
+        const parent = words.get(task.item_id);
+        if (!parent || getRecordProfileId(task) !== getRecordProfileId(parent) ||
+            !(parent.date === task.created_date || parent.daily_exposures?.[task.created_date] > 0)) invalid();
+        // A prior exposure can start a later cycle, but it cannot retroactively
+        // create a task. The first date can itself be a supplied study date.
+        const created = Date.parse(task.created_at);
+        if (created < Date.parse(parent.created_at) ||
+            (parent.date !== task.created_date &&
+             Date.parse(task.created_date + "T00:00:00+14:00") > created)) invalid();
+        if (!streams.has(parent.id)) streams.set(parent.id, []);
+        streams.get(parent.id).push(task);
+      }
+      if (task.reviewed) {
+        if (!completed.has(task.item_id)) completed.set(task.item_id, new Set());
+        completed.get(task.item_id).add(task.review_stage);
+      }
+      if (task.archived) continue;
+      if (isProgressReviewTask(task) || active.has(task.item_id)) invalid();
+      active.set(task.item_id, task);
+    }
+    for (const word of data.words) {
+      const schedule = word.review_schedule;
+      const done = completed.get(word.id);
+      const open = active.get(word.id);
+      if (!["word", "expression"].includes(word.item_type) ||
+          !backupDate(word.date) || !backupDate(word.last_seen_date) || !backupTimestamp(word.last_seen_at) ||
+          !isObject(word.daily_exposures) || !Object.keys(word.daily_exposures).every(backupDate) ||
+          (word.last_seen_date !== word.date && !(word.daily_exposures[word.last_seen_date] > 0)) ||
+          typeof word.note !== "string" || typeof word.source_url !== "string" ||
+          !isObject(schedule) || stageIndex(schedule.current_stage) < 0 ||
+          !Array.isArray(schedule.completed_stages) ||
+          new Set(schedule.completed_stages).size !== schedule.completed_stages.length ||
+          schedule.completed_stages.some(stage => !done?.has(stage)) ||
+          (word.review_status === "pending" ? done || schedule.current_stage !== "D0" || word.archived_at : !done) ||
+          (firstReviewStageForItem(word) && !open && word.review_status !== "archived")) invalid();
+      if (streams.has(word.id)) link = reviewLineage(word, streams.get(word.id), unknownReviewChain, verifiedRoots);
+      if (!open) continue;
+      const next = STAGES.find(stage => stage.id === nextReviewStageForItem(word, open.review_stage));
+      if (next && !backupTimestamp(scheduleDate(open.created_date, next))) invalid();
+    }
+    return link;
+  }
+
+  async function inspectBackup(payload) {
+    const invalid = () => { throw new Error("Use a complete, unmodified JSON export. / 请选择完整的原始 JSON 备份。"); };
+    if (!isObject(payload) || payload.export_format_version !== EXPORT_FORMAT_VERSION ||
+        payload.data_version !== CURRENT_VERSION || !backupTimestamp(payload.exported_at)) invalid();
+    const legacy = payload.plugin_version === "1.3.6.2";
+    const keys = ["export_format_version", "data_version", "exported_at", "plugin_version",
+      "active_profile_id", "profiles", ...COLLECTIONS];
+    if (!legacy) keys.push("settings", "checksum");
+    if (Object.keys(payload).length !== keys.length || keys.some(key => !Object.hasOwn(payload, key))) invalid();
+    if (!legacy) {
+      const { checksum, ...snapshot } = payload;
+      if (payload.plugin_version !== PLUGIN_VERSION || !isObject(snapshot.settings) ||
+          Object.keys(snapshot.settings).length !== 2 ||
+          !["focus", "recall"].every(k => typeof snapshot.settings[k] === "boolean") ||
+          checksum !== await backupChecksum(snapshot)) invalid();
+    }
+    const data = { version: CURRENT_VERSION, active_profile_id: payload.active_profile_id };
+    for (const key of ["profiles", ...COLLECTIONS]) {
+      if (!Array.isArray(payload[key]) || !payload[key].every(isObject)) invalid();
+      data[key] = payload[key];
+    }
+    const profiles = new Set(data.profiles.map(row => row.id));
+    if (!profiles.has(DEFAULT_PROFILE_ID) || !profiles.has(data.active_profile_id)) invalid();
+    for (const collection of PROFILE_COLLECTIONS) {
+      if (data[collection].some(row => !profiles.has(getRecordProfileId(row)))) invalid();
+    }
+    checkBackupRecords(data, invalid);
+    checkBackupReviews(data, invalid);
+    validateCommitCandidate(data);
+    const report = buildIntegrityDiagnostics(data);
+    if (report.status !== "healthy" || applyBrokerOperation(data, "REPAIR_INTEGRITY").changed) invalid();
+    // Reject inputs that would silently change when read back through the normal store.
+    const normalized = normalizeData(data);
+    for (const key of ["profiles", ...COLLECTIONS]) {
+      if (stableJson(normalized[key]) !== stableJson(data[key])) invalid();
+    }
+    return { data, settings: legacy ? null : payload.settings, counts: report.collection_counts };
+  }
+
   function exportJson(data) {
     return JSON.stringify(buildExportPayload(data), null, 2);
   }
@@ -2439,6 +3126,8 @@
   }
 
   globalThis.AimReadStore = {
+    cardSource,
+    distinctReviewTasks,
     STORE_KEY,
     RECOVERY_KEY,
     MUTATION_MESSAGE_TYPE,
@@ -2490,6 +3179,8 @@
     repairMissingD0,
     clearTestData,
     updateSetting,
+    readSetting,
+    getLibraryContext,
     statsForDate,
     friendsMinutesForDate,
     buildDailyStats,
@@ -2508,6 +3199,11 @@
     normalizeWord,
     wordCount,
     buildExportPayload,
+    stableJson,
+    backupChecksum,
+    currentBackup,
+    checkedBackup,
+    inspectBackup,
     exportJson,
     exportCsv,
     stages: STAGES,

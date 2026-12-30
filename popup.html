@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Aim Read Vocabulary Tracker</title>
+    <title>Aim Reader Learning Tracker</title>
     <link rel="stylesheet" href="popup.css">
   </head>
   <body>
@@ -151,7 +151,7 @@
 
       <section class="tab-panel" data-panel="advanced" hidden>
         <h2>Advanced</h2>
-        <p id="extension-version" class="version-text">Version: V1.3.6.2 Stable</p>
+        <p id="extension-version" class="version-text">Version: V1.3.6.3 Stable</p>
         <label class="switch aimread-bilingual-field"><input id="setting-focus" type="checkbox" aria-label="Focus Reading Mode / 专注阅读模式"><span data-aimread-bilingual="Focus Reading Mode">Focus Reading Mode</span><small>May affect text capture on some pages.</small></label>
         <label class="switch aimread-bilingual-field"><input id="setting-recall" type="checkbox" aria-label="Recall Mode / 回忆模式"><span data-aimread-bilingual="Recall Mode">Recall Mode</span><small>No webpage text marking in V1.2.</small></label>
         <p id="debug-mode"></p>
@@ -178,7 +178,15 @@
             <div class="diagnostics-counts"><dt>Collections</dt><dd id="diagnostics-collections">Not run</dd></div>
           </dl>
         </div>
-        <p class="planned">Import JSON is not enabled yet. Export backup first before future import support.</p>
+        <button id="open-backup" type="button">Check backup / 检查备份</button>
+        <section id="backup-tools" class="diagnostics-card" hidden>
+          <h3>Full backup / 完整备份</h3>
+          <label>只选自己的全量 JSON。选择文件仅检查。
+            <input id="backup-file" type="file" accept=".json,application/json">
+          </label>
+          <p id="backup-status" role="status">仅限空库恢复，不合并或覆盖。</p>
+          <button type="button" id="restore-empty" disabled>Restore to empty store / 恢复到空库</button>
+        </section>
         <p id="advanced-status" role="status"></p>
       </section>
     </main>
