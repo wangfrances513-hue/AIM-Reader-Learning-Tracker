@@ -3,7 +3,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
+const captureStatus = { textContent: "" };
 globalThis.__AIMREAD_POPUP_TEST_MODE__ = true;
+globalThis.document = {
+  getElementById(id) {
+    return id === "capture-status" ? captureStatus : null;
+  }
+};
 globalThis.AimReadStore = {
   normalizeText(value) {
     return String(value || "").trim().replace(/\s+/g, " ");
@@ -16,7 +22,8 @@ const {
   registerPopupSpeechLifecycle,
   resetPopupSpeechTestState,
   setSpeechModulePromiseForTest,
-  speakText
+  speakText,
+  speechFailureMessage
 } = globalThis.AimReadPopupTestHooks;
 
 function flushPromises() {
@@ -33,6 +40,7 @@ function deferred() {
 
 test.beforeEach(() => {
   resetPopupSpeechTestState();
+  captureStatus.textContent = "";
 });
 
 test("rapid popup requests invoke speech once for only the latest text", async () => {
@@ -109,4 +117,29 @@ test("pagehide invalidates pending popup speech and cancels owned speech", async
 
   assert.deepEqual(spoken, []);
   assert.equal(cancelCalls, 1);
+});
+
+test("popup Speak shows the safe local-voice message when the controller blocks speech", async () => {
+  let calls = 0;
+  const speech = {
+    speak() {
+      calls += 1;
+      return Promise.resolve(false);
+    },
+    getDiagnostics() {
+      return { blockedReason: "no-trusted-local-english-voice" };
+    },
+    cancelOwnedSpeech() {
+      return false;
+    }
+  };
+  setSpeechModulePromiseForTest(Promise.resolve(speech));
+
+  speakText("education");
+  await flushPromises();
+
+  assert.equal(calls, 1);
+  assert.equal(captureStatus.textContent, speechFailureMessage(speech));
+  assert.match(captureStatus.textContent, /No safe local English voice is available/);
+  assert.match(captureStatus.textContent, /未找到安全的本地英语语音/);
 });

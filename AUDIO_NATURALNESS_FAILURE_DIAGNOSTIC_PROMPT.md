@@ -15,9 +15,7 @@ pull requests during this audit.
 
 ## Project
 
-```text
-/Users/fanwang/Documents/AIM-Reader-GitHub-Publish-v1.3.6.2-Mac/repo-macos-natural-voice-candidate
-```
+Use an isolated checkout of the project.
 
 Expected branch:
 
@@ -28,7 +26,7 @@ fix/macos-natural-speak-voice
 ## Confirmed Failure Evidence
 
 - The unpacked candidate is loaded from the expected folder.
-- Candidate extension ID: `gnhkipgmeglblkiffinhinffedcchoaa`.
+- The candidate extension ID was verified locally.
 - The other AIM Reader Learning Tracker extension was disabled.
 - Candidate runtime diagnostics confirmed:
 
@@ -48,9 +46,8 @@ fix/macos-natural-speak-voice
 - Chrome exposes local `Samantha / en-US` with `localService: true`.
 - A controlled popup-controller test selected local Samantha and the user
   confirmed that sample sounded natural.
-- Chrome configuration was rechecked: candidate ID
-  `gnhkipgmeglblkiffinhinffedcchoaa` was enabled from the expected folder and
-  the other AIM Reader extension was disabled.
+- Chrome configuration was rechecked: the candidate was enabled from the
+  expected folder and the other AIM Reader extension was disabled.
 - The remaining sharp controls were identified as:
 
   ```text

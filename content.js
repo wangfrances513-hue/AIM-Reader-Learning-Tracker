@@ -15,6 +15,25 @@
   const APP_NAME = CONFIG.appName || "Aim Reader Learning Tracker";
   const SETTINGS_KEY = `${CONFIG.storageKey || "aimReaderLearningDataV2"}Settings`;
   const EXPORT_PREFIX = "aim-reader-learning";
+  const PROGRESS_REQUIRED = "Enter the current article’s progress (0–100%). / 请手填本篇进度（0–100%）。";
+  // Each tab has its own unsaved inputs. The URL indexes drafts only.
+  // Neither the address nor a DOM attribute is evidence of paragraph ownership.
+  const readingDrafts = new Map();
+  // A save remains attached to its own immutable draft until both the
+  // broker receipt and history read finish. Other routes stay independent.
+  const readingSaves = new Map();
+  const readingNotices = new Map();
+  const READING_KEYS = ["title","url","count","time","progress","round","status"];
+  const WORD_KEYS = ["word","original_sentence","my_sentence","use_case","note","source_title","source_url"];
+  let wordDraft = null;
+  let submittingWord = null;
+  let wordNotice = "";
+  let browserDocument = null;
+  let observedRoot = null;
+  let renderGeneration = 0;
+  let selectionObserver = null;
+  const HOME_READING_HINT = "Open an article to save a reading session. / 请打开文章后再保存阅读记录。";
+  const STALE_READING_HINT = "Check the current article. Your earlier draft is kept on its page. / 请核对当前文章，原草稿保留在原文。";
   const MODES = CONFIG.friends?.modes || ["CN_SUB", "EN_SUB", "NO_SUB", "SPEED_REVIEW"];
   const SPEEDS = CONFIG.friends?.speeds || ["1.0x", "1.25x", "1.5x", "2.0x"];
   const FRIENDS_PRIMARY_MODES = Array.isArray(STORE?.friendsPrimaryModes)
@@ -22,7 +41,10 @@
     : ["CN_SUB", "EN_SUB", "NO_SUB"];
   const FRIENDS_SORT_MODES = ["latest", "earliest", "fewest"];
   const WORD_RE = /[A-Za-z][A-Za-z'-]*/g;
-  const CONTENT_VERSION = CONFIG.versionName || "V1.3.6.2 Stable";
+  const CONTENT_VERSION = CONFIG.versionName || "V1.3.6.3 Stable";
+  const NO_SAFE_LOCAL_VOICE_REASON = "no-trusted-local-english-voice";
+  const SAFE_LOCAL_VOICE_MESSAGE = "No safe local English voice is available. Install or download an English system voice, then reload Chrome. / 未找到安全的本地英语语音。请先安装或下载系统英语语音，然后重新加载 Chrome。";
+  const GENERIC_SPEECH_UNAVAILABLE_MESSAGE = "Pronunciation is unavailable in this browser.";
   const BILINGUAL_LABELS = Object.freeze({
     "More details": "更多信息",
     "Today": "今日",
@@ -37,11 +59,14 @@
     "Manual Add": "手动添加",
     "Reading History": "阅读历史",
     "Today details": "今日详情",
-    "Save selection": "保存选中内容",
+    "Check selection": "核对选词",
+    "Use this URL": "填入当前网址",
+    "Discard draft": "放弃草稿",
+    "Total words": "文章总词数",
+    "Minutes": "阅读分钟数",
     "Export JSON": "导出 JSON",
     "Export CSV": "导出 CSV",
-    "Validate JSON backup": "验证 JSON 备份",
-    "Validate Import JSON": "验证导入 JSON",
+    "Check backup": "检查备份",
     "Expression / word": "单词或短语",
     "Original sentence": "原句",
     "My sentence": "我的例句",
@@ -52,7 +77,7 @@
     "Source URL": "来源网址",
     "Save Manual Card": "保存手动卡片",
     "Search words / expressions": "搜索单词或短语",
-    "Save current selection": "保存当前选中内容",
+    "Check selection": "保存当前选中内容",
     "Word / expression": "单词或短语",
     "Memory level": "记忆等级",
     "Sentence / original sentence": "句子 / 原句",
@@ -144,6 +169,7 @@
     highlightToken: 0,
     wordPickerEnabled: false,
     revealedReviewIds: new Set(),
+    renderedReviewTasks: new Map(),
     processingReviewIds: new Set(),
     processingFriendsDeletes: new Set(),
     friendsEdit: null,
@@ -153,13 +179,12 @@
     friendsExpandedEpisodeKey: "",
     friendsSaving: false,
     friendsAddDraft: null,
-    readingRetryTimer: null,
-    readingRetryRouteIdentity: "",
     routeIdentity: "",
-    routeLoadingStartedAt: Date.now(),
+    routeEpoch: 0,
+    readingFormRoute: "",
+    selectionAnchor: null,
     routeCheckTimer: null,
     routeHandlersInstalled: false,
-    articleMetadata: null,
     lastProgressPercent: null,
     managedScrollContainer: null,
     progressFrame: null,
@@ -170,6 +195,8 @@
     readingActivityDisplayTimer: null,
     readingActivityDisabledReason: "",
     reviewSidecarOpen: false,
+    reviewSidecarDisplayed: null,
+    reviewSidecarNeedsReveal: false,
     reviewSidecarSessionTotal: 0,
     reviewSidecarCompleted: 0,
     reviewSidecarRevealedTaskId: "",
@@ -230,6 +257,12 @@
   if (globalThis.__AIMREAD_CONTENT_TEST_MODE__) {
     globalThis.AimReadContentTestHooks = {
       state,
+      initializeRouteState,
+      handleInput,
+      installRouteChangeHandling,
+      cleanupTransientRuntime,
+      renderReading,
+      renderToday,
       isTopLevelFrame: IS_TOP_LEVEL_FRAME,
       initializeReadingActivity,
       installReadingActivityListeners,
@@ -330,7 +363,8 @@
       boundedReviewSidecarProgress,
       handleRuntimeMessage,
       handleClick,
-      speak
+      speak,
+      speechFailureMessage
     };
   } else {
     init();
@@ -345,7 +379,10 @@
       injectShell();
       initializeRouteState();
       installRouteChangeHandling();
-      await loadAll();
+      const [context] = await Promise.all([
+        chrome.runtime.sendMessage({type:"AIMREAD_DOCUMENT_CONTEXT"}).catch(() => null), loadAll()
+      ]);
+      if (context?.documentId) browserDocument = Object.freeze(context);
       refreshArticleRoot();
       initializeReadingActivity();
       installReadingActivityListeners();
@@ -353,8 +390,6 @@
       renderPanel();
       highlightSavedWords();
       bindEvents();
-      window.addEventListener("scroll", handleWindowScroll, { passive: true });
-      window.addEventListener("resize", handleViewportChange, { passive: true });
       chrome.runtime.onMessage.addListener(handleRuntimeMessage);
       debugLog("content script loaded");
       debugLog("content ready", location.href);
@@ -365,59 +400,40 @@
 
   function initializeRouteState() {
     state.routeIdentity = currentRouteIdentity();
-    state.routeLoadingStartedAt = Date.now();
   }
 
   function currentRouteIdentity() {
-    const params = new URLSearchParams(location.search);
-    const articleMatch = location.pathname.match(/\/daily-feed\/([^/?#]+)/i);
-    let articleId = articleMatch?.[1] || "";
-    try {
-      articleId = decodeURIComponent(articleId);
-    } catch {
-      articleId = String(articleId || "");
-    }
-    const categoryId = params.get("categoryId") || params.get("category_id") || "";
-    return [
-      location.hostname.toLowerCase(),
-      location.pathname,
-      cleanText(articleId),
-      cleanText(categoryId)
-    ].join("|");
+    return location.href;
   }
 
   function installRouteChangeHandling() {
     if (state.routeHandlersInstalled) return;
     state.routeHandlersInstalled = true;
-    wrapHistoryRouteMethod("pushState");
-    wrapHistoryRouteMethod("replaceState");
+    // Page scripts and isolated content scripts do not share History method overrides.
+    window.navigation?.addEventListener("currententrychange", scheduleRouteCheck);
     window.addEventListener("popstate", scheduleRouteCheck);
   }
 
-  function wrapHistoryRouteMethod(methodName) {
-    const current = history[methodName];
-    if (typeof current !== "function" || current.__aimReaderTrackerWrapped) return;
-    const wrapped = function (...args) {
-      const result = current.apply(this, args);
-      scheduleRouteCheck();
-      return result;
-    };
-    Object.defineProperty(wrapped, "__aimReaderTrackerWrapped", { value: true });
-    history[methodName] = wrapped;
-  }
-
   function scheduleRouteCheck() {
+    // Even a same-URL history replacement retires an earlier selection.
+    const nextIdentity = currentRouteIdentity();
+    if (nextIdentity === state.routeIdentity) {
+      state.routeEpoch += 1;
+      retireSelection();
+      return;
+    }
+    resetRouteState(nextIdentity);
     if (state.routeCheckTimer) clearTimeout(state.routeCheckTimer);
     state.routeCheckTimer = setTimeout(() => {
       state.routeCheckTimer = null;
-      const nextIdentity = currentRouteIdentity();
-      if (nextIdentity === state.routeIdentity) return;
-      resetRouteState(nextIdentity);
+      if (nextIdentity !== currentRouteIdentity()) return;
       refreshArticleRoot({ skipRouteCheck: true });
-      syncManagedScrollContainer();
       scheduleProgressUpdate();
       const panel = document.getElementById("aimread-panel");
-      if (state.data && panel?.classList.contains("aimread-open")) renderPanel();
+      if (state.data && panel?.classList.contains("aimread-open") &&
+          (state.selectedTab === "today" || state.selectedTab === "reading")) {
+        renderPanel();
+      }
     }, 0);
   }
 
@@ -425,7 +441,6 @@
     const nextIdentity = currentRouteIdentity();
     if (!state.routeIdentity) {
       state.routeIdentity = nextIdentity;
-      state.routeLoadingStartedAt = Date.now();
       return;
     }
     if (nextIdentity !== state.routeIdentity) {
@@ -434,31 +449,40 @@
   }
 
   function resetRouteState(nextIdentity) {
+    state.routeEpoch += 1;
+    retireSelection();
     resetReadingActivityForRoute();
-    clearReadingRetryTimer();
     cancelScheduledProgressUpdate();
     removeManagedScrollListener();
     disableWordPicker();
     removeSelectionUnlockCss();
     state.articleRoot?.classList.remove("aimread-article-root");
     state.articleRoot = null;
-    state.articleMetadata = null;
     state.lastProgressPercent = null;
     state.routeIdentity = nextIdentity;
-    state.routeLoadingStartedAt = Date.now();
     const progressEl = document.getElementById("aimread-progress");
     if (progressEl) progressEl.style.width = "0%";
   }
 
-  function clearReadingRetryTimer() {
-    if (state.readingRetryTimer) clearTimeout(state.readingRetryTimer);
-    state.readingRetryTimer = null;
-    state.readingRetryRouteIdentity = "";
-  }
-
   function cleanupTransientRuntime() {
+    retireSelection();
+    readingDrafts.clear();
+    readingSaves.clear();
+    readingNotices.clear();
+    wordDraft = null;
+    submittingWord = null;
+    wordNotice = "";
+    if (state.pageEvents) chrome.storage?.onChanged?.removeListener(onSettingsChanged);
+    state.pageEvents?.abort();
+    state.pageEvents = null;
+    clearTimeout(state.selectionTimer);
+    state.selectionTimer = null;
+    if (state.routeHandlersInstalled) {
+      window.navigation?.removeEventListener("currententrychange", scheduleRouteCheck);
+      window.removeEventListener("popstate", scheduleRouteCheck);
+      state.routeHandlersInstalled = false;
+    }
     cleanupReadingActivity("extension context invalidation");
-    clearReadingRetryTimer();
     if (state.routeCheckTimer) clearTimeout(state.routeCheckTimer);
     state.routeCheckTimer = null;
     cancelScheduledProgressUpdate();
@@ -554,7 +578,8 @@
   }
 
   function isReadingActivityEligible() {
-    return Boolean(IS_TOP_LEVEL_FRAME && state.readingActivityClock && hasMeaningfulReadingContent());
+    return Boolean(IS_TOP_LEVEL_FRAME && state.readingActivityClock &&
+      hasMeaningfulReadingContent());
   }
 
   function syncReadingActivityEligibility() {
@@ -718,9 +743,14 @@
     return payload;
   }
 
-  async function commitReadingSession(payload) {
+  async function commitReadingSession(payload, draft) {
+    const epoch = state.routeEpoch;
     const result = await STORE.saveReadingSession(payload);
-    resetReadingActivityAfterVerifiedSave();
+    if (!result?.item?.id) throw new Error("Missing reading receipt.");
+    if (state.routeEpoch === epoch && (!draft || readingDrafts.get(currentRouteIdentity()) === draft)) {
+      // The optional display clock cannot invalidate a confirmed write.
+      try { resetReadingActivityAfterVerifiedSave(); } catch { clearReadingActivityDisplayTimer(); }
+    }
     return result;
   }
 
@@ -732,28 +762,13 @@
   }
 
   function readingTimingStatus() {
-    const input = document.getElementById?.("aimread-reading-time");
-    const manualValue = Number(input?.value);
-    if (input?.dataset?.durationEdited === "true" && input.value !== "" && Number.isFinite(manualValue) && manualValue >= 0) {
-      return { state: "manual", text: "Manual duration override will be saved." };
-    }
+    if (isStaleReadingForm()) return { state: "paused", text: STALE_READING_HINT };
+    const saving = readingSaves.get(state.readingFormRoute);
+    if (saving) return { state: "paused", text: saving.label + " · Saving… / 正在保存，新的编辑请稍后提交。" };
+    if (valueOf("aimread-reading-time") !== "") return { state: "manual", text: "Manual time / 已手填时长" };
     const snapshot = safeReadingActivitySnapshot();
-    if (!snapshot?.hasReliableActivity) {
-      const reason = state.readingActivityDisabledReason ? ` (${state.readingActivityDisabledReason})` : "";
-      return { state: "estimate", text: `Estimated duration will be used until reading activity is detected${reason}.` };
-    }
-    const duration = formatActiveDuration(snapshot.activeDurationMs);
-    if (snapshot.isActive) return { state: "active", text: `Active reading: ${duration} (not saved yet).` };
-    const reasonLabels = {
-      idle: "idle",
-      hidden: "tab hidden",
-      blur: "window unfocused",
-      "page hidden": "page hidden",
-      "route unavailable": "reading route unavailable",
-      "route change": "route changed"
-    };
-    const reason = reasonLabels[snapshot.pauseReason] || snapshot.pauseReason || "paused";
-    return { state: "paused", text: `Active reading: ${duration} (paused: ${reason}; not saved yet).` };
+    const hint = snapshot?.hasReliableActivity ? "Page activity / 本页活动 " + formatActiveDuration(snapshot.activeDurationMs) + ". " : "";
+    return {state:"estimate", text:hint + "Blank uses an estimate. / 留空按总词数估算。"};
   }
 
   function updateReadingTimingStatus() {
@@ -805,7 +820,7 @@
 
     const toolbar = el("div", { id: "aimread-toolbar", "data-aim-tracker-root": "true" });
     toolbar.innerHTML = `
-      <button type="button" data-action="toggle-panel" title="Open Learning Panel / 打开学习面板" aria-label="Open Learning Panel / 打开学习面板">P</button>
+      <button type="button" data-action="toggle-panel" aria-expanded="false" aria-controls="aimread-panel" title="Open Learning Panel / 打开学习面板" aria-label="Open Learning Panel / 打开学习面板">P</button>
     `;
     installTrackerKeyboardBoundary(toolbar);
     document.documentElement.append(toolbar);
@@ -863,7 +878,7 @@
 
     const pop = el("div", { id: "aimread-selection-pop", "data-aim-tracker-root": "true" });
     pop.innerHTML = `
-      <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Save"))}">${bilingualLabelHtml("Save")}</button>
+      <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Check selection"))}">${bilingualLabelHtml("Check selection")}</button>
       <button class="aimread-bilingual-control" type="button" data-action="speak-selection" aria-label="${escapeAttr(bilingualAccessibleName("Speak"))}">${bilingualLabelHtml("Speak")}</button>
     `;
     installTrackerKeyboardBoundary(pop);
@@ -872,18 +887,42 @@
     document.documentElement.append(el("div", { id: "aimread-toast", "data-aim-tracker-root": "true" }));
   }
 
+  function onSettingsChanged(changes, area) {
+    if (area !== "local" || !changes[SETTINGS_KEY]) return;
+    for (const key of ["focus","recall"]) syncSetting(key, settingSequence[key]).catch(() => {});
+  }
+
   function bindEvents() {
-    document.addEventListener("click", handleClick);
-    document.addEventListener("change", handleChange);
-    document.addEventListener("input", handleInput);
-    document.addEventListener("submit", handleSubmit);
-    document.addEventListener("mouseup", () => setTimeout(showSelectionPop, 0));
-    document.addEventListener("keydown", handleGlobalKeydown);
+    if (state.pageEvents) return;
+    state.pageEvents = new AbortController();
+    chrome.storage?.onChanged?.addListener(onSettingsChanged);
+    const { signal } = state.pageEvents;
+    // A Reader button with the same data-action must not operate the extension.
+    for (const [type, action] of Object.entries({
+      click: handleClick, change: handleChange, input: handleInput, submit: handleSubmit
+    })) {
+      document.addEventListener(type, event => {
+        if (event.isTrusted && isInsideTrackerUI(event)) action(event);
+      }, { signal });
+    }
+    document.addEventListener("mouseup", event => {
+      if (!event.isTrusted || isInsideTrackerUI(event)) return;
+      clearTimeout(state.selectionTimer);
+      const anchor = captureSelectionAnchor();
+      state.selectionAnchor = anchor;
+      state.selectionTimer = setTimeout(() => showSelectionPop(anchor), 0);
+    }, { signal });
+    document.addEventListener("contextmenu", event => {
+      if (event.isTrusted && !isInsideTrackerUI(event)) state.selectionAnchor = captureSelectionAnchor();
+    }, { signal });
+    document.addEventListener("keydown", handleGlobalKeydown, { signal });
+    window.addEventListener("scroll", handleWindowScroll, { passive: true, signal });
+    window.addEventListener("resize", handleViewportChange, { passive: true, signal });
   }
 
   function handleGlobalKeydown(event) {
     handleReadingNavigationKey(event);
-    if (isComposingEvent(event)) return;
+    if (!event.isTrusted || isComposingEvent(event)) return;
     if (isInsideTrackerUI(event)) return;
     if (isEditableTarget(event)) return;
     if (state.wordPickerEnabled && event.key === "Escape") {
@@ -896,7 +935,12 @@
     if (!event.altKey) return;
     if (isWordsOrSearchPage()) return;
 
-    const key = String(event.key || "").toLowerCase();
+    if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.shiftKey ||
+        event.getModifierState?.("AltGraph")) return;
+    // Option produces a different glyph on macOS. Use the physical shortcut
+    // only when its key is not already an ASCII letter.
+    const key = /^[a-z]$/i.test(event.key) ? event.key.toLowerCase() :
+      /^Key[AFRS]$/.test(event.code) ? event.code.slice(3).toLowerCase() : "";
     let handled = true;
     if (key === "a") togglePanel();
     else if (key === "f") setSetting("focus", !state.settings.focus);
@@ -919,6 +963,11 @@
 
   function handleTrackerKeyboardBoundary(event) {
     if (!isInsideTrackerUI(event)) return;
+    if (event.currentTarget.id === "aimread-panel" && event.type === "keydown" &&
+        event.key === "Escape" && !event.defaultPrevented && !isComposingEvent(event) && !isEditableTarget(event)) {
+      event.preventDefault();
+      togglePanel(false);
+    }
     event.stopPropagation();
   }
 
@@ -957,12 +1006,37 @@
     const toggleFriendsHistory = event.target.closest("[data-toggle-friends-history]")?.dataset.toggleFriendsHistory;
     const addNextFriends = event.target.closest("[data-add-next-friends]")?.dataset.addNextFriends;
 
+    if ((sidecarControl || reviewAction || completeTask || deleteWord || deleteReading) &&
+        (!event.isTrusted || !event.target.closest("#aimread-panel, #aimread-review-sidecar"))) return;
     if (sidecarControl) {
       await handleReviewSidecarAction(sidecarControl);
       return;
     }
     if (toggleWordDetails) {
       toggleWordCardDetails(toggleWordDetails);
+      return;
+    }
+    if (event.isTrusted && ["use-location", "discard-reading", "discard-word"].includes(action) &&
+        event.target.closest("#aimread-panel")) {
+      if (action === "use-location") useLocation(state.selectedTab);
+      else {
+        if (action === "discard-reading") {
+          if (state.selectedTab !== "reading" || isStaleReadingForm()) {
+            renderPanel();
+            toast(STALE_READING_HINT);
+            return;
+          }
+          // Discard affects edits only. It cannot cancel a dispatched write.
+          readingDrafts.delete(state.readingFormRoute);
+        } else {
+          if (state.selectedTab !== "words") return;
+          // The old request still owns its write, never the next draft.
+          wordDraft = null;
+          submittingWord = null;
+          wordNotice = "";
+        }
+        renderPanel();
+      }
       return;
     }
     if (tab) {
@@ -1027,9 +1101,13 @@
     if (action === "close-panel") togglePanel(false);
     if (action === "toggle-focus") setSetting("focus", !state.settings.focus);
     if (action === "toggle-recall") setSetting("recall", !state.settings.recall);
-    if (action === "save-selection") saveSelection();
+    if (action === "save-selection" && (event.detail || 0) <= 1) saveSelection();
     if (action === "speak-selection") speakSelection();
-    if (action === "save-reading") saveReading();
+    if (action === "save-reading" && event.isTrusted && event.target.closest("#aimread-panel")) {
+      if (event.detail > 1) return;
+      await saveReading();
+      return;
+    }
     if (action === "open-review-sidecar" && event.isTrusted === true) {
       openReviewSidecar(event.target.closest('[data-action="open-review-sidecar"]'));
     }
@@ -1041,12 +1119,27 @@
       setNextFriendsRound();
       return;
     }
-    if (action === "export-json") exportJson();
-    if (action === "export-csv") exportCsv();
-    if (action === "validate-import-json") validateImportJson();
+    if (["export-json", "export-csv", "open-backup"].includes(action) &&
+        event.isTrusted && event.target.closest("#aimread-panel")) {
+      try {
+        if (action === "open-backup") {
+          const result = await chrome.runtime.sendMessage({ type: "AIMREAD_OPEN_BACKUP" });
+          if (!result?.ok) throw new Error("Cannot open backup tools.");
+        } else if (action === "export-json") {
+          const {backup, restorable} = await STORE.checkedBackup();
+          downloadText(`${EXPORT_PREFIX}-${STORE.dateKey()}.json`, JSON.stringify(backup, null, 2), "application/json");
+          if (!restorable) toast("Archive only. Manual check required. / 仅供留存，记录异常，不能自动恢复。");
+        } else {
+          downloadText(`${EXPORT_PREFIX}-${STORE.dateKey()}.csv`, STORE.exportCsv(await STORE.getData()), "text/csv;charset=utf-8");
+        }
+      } catch {
+        toast("Backup unavailable. Check Advanced in the extension. / 请在扩展的高级选项中检查备份。");
+      }
+    }
   }
 
   async function handleChange(event) {
+    rememberField(event);
     if (event.target.matches("[data-friends-add-field]")) {
       const field = String(event.target.dataset.friendsAddField || "");
       updateFriendsAddDraftFromControl(event.target);
@@ -1079,10 +1172,6 @@
       updateReadingTimingStatus();
       return;
     }
-    if (event.target.matches("#aimread-reading-progress")) {
-      event.target.dataset.progressEdited = "true";
-      return;
-    }
     if (event.target.matches("[data-word-note]")) {
       await STORE.updateWordNote(event.target.dataset.wordNote, event.target.value);
       await refreshData();
@@ -1092,6 +1181,7 @@
   }
 
   function handleInput(event) {
+    rememberField(event);
     if (event.target.matches("[data-friends-add-field]")) {
       updateFriendsAddDraftFromControl(event.target);
       return;
@@ -1099,10 +1189,6 @@
     if (event.target.matches("#aimread-reading-time")) {
       event.target.dataset.durationEdited = "true";
       updateReadingTimingStatus();
-      return;
-    }
-    if (event.target.matches("#aimread-reading-progress")) {
-      event.target.dataset.progressEdited = "true";
       return;
     }
     if (event.target.matches("[data-word-search]")) renderWordResults(event.target.value);
@@ -1122,6 +1208,10 @@
       sendResponse({ ok: true, version: CONTENT_VERSION });
       return false;
     }
+    if (message?.type === "AIMREAD_ARTICLE_SOURCE") {
+      sendResponse({ok: false, reason: "MANUAL_SOURCE_ONLY"});
+      return false;
+    }
     if (message?.type === "AIMREAD_GET_SELECTION_META") {
       injectSelectionUnlockCss();
       let meta;
@@ -1139,7 +1229,8 @@
       return false;
     }
     if (message?.type === "AIMREAD_SET_SETTING") {
-      setSetting(message.key, Boolean(message.value))
+      // Popup already committed this choice. A delayed notification must never write again.
+      Promise.all(["focus", "recall"].map(key => syncSetting(key, settingSequence[key])))
         .then(() => sendResponse?.({ ok: true }))
         .catch(error => {
           handleExtensionContextError(error);
@@ -1150,7 +1241,7 @@
     }
     if (message?.type === "AIMREAD_SAVE_SELECTION") {
       saveSelectionText(message.text || "")
-        .then(() => sendResponse?.({ ok: true }))
+        .then(opened => sendResponse?.({ ok: false, draftOpened: Boolean(opened) }))
         .catch(error => {
           handleExtensionContextError(error);
           console.error("[AimReaderTracker] save selection message failed", error);
@@ -1178,7 +1269,7 @@
       }
       refreshData()
         .then(() => {
-          if (document.getElementById("aimread-panel")?.classList.contains("aimread-open")) renderPanel();
+          if (document.getElementById("aimread-panel")?.classList.contains("aimread-open")) refreshPanelAfterCapture();
           sendResponse?.({ ok: true });
         })
         .catch(error => {
@@ -1223,29 +1314,98 @@
     return best;
   }
 
-  function getArticleStats() {
-    syncRouteState();
-    if (!state.articleRoot?.isConnected) refreshArticleRoot({ skipRouteCheck: true });
-    const metadata = extractArticleMetadata();
-    const progress = detectReadingProgress();
-    const text = textWithoutTrackerUi(state.articleRoot || document.body);
-    const bodyWordCount = STORE.wordCount(text);
-    const word_count = metadata.article_total_words || bodyWordCount;
-    const article = {
-      ...metadata,
-      ...progress,
-      word_count,
-      reading_time: metadata.estimated_read_minutes || estimateReadingMinutes(word_count)
-    };
-    state.articleMetadata = article;
-    return article;
+  function articleContentRoot() {
+    const root = state.articleRoot;
+    if (root?.matches?.("article")) return root;
+    return root?.closest?.("article") || root?.querySelector?.("article") || root;
+  }
+
+  function readingField(key) {
+    return document.getElementById("aimread-reading-" + key);
+  }
+
+  function draftFields(kind) {
+    const form = body()?.querySelector?.("[data-manual-add-form]");
+    const reading = kind === "reading";
+    const keys = reading ? READING_KEYS : WORD_KEYS;
+    return Object.fromEntries(keys.map(key => [key, reading ? readingField(key) : form?.elements?.namedItem(key)]));
+  }
+
+  function restoreFields(kind, values) {
+    if (!values) return;
+    for (const [key, field] of Object.entries(draftFields(kind))) {
+      if (field) field.value = values[key] ?? (key === "status" ? "completed" : "");
+    }
+  }
+
+  function rememberField(event) {
+    if (!event.isTrusted || !event.target.closest?.("#aimread-panel")) return;
+    const kind = state.selectedTab;
+    if (kind !== "reading" && kind !== "words") return;
+    const pair = Object.entries(draftFields(kind)).find(([, field]) => field === event.target);
+    if (!pair) return;
+    const [key, field] = pair;
+    if (kind === "reading") {
+      const page = state.readingFormRoute;
+      if (!page) return;
+      readingDrafts.set(page, Object.freeze({ ...readingDrafts.get(page), [key]: field.value }));
+    } else {
+      wordDraft = Object.freeze({ ...wordDraft, [key]: field.value });
+    }
+  }
+
+  function matchesDraft(kind, draft) {
+    return Object.entries(draftFields(kind)).every(([key, field]) =>
+      field && field.value === (draft?.[key] ?? (key === "status" ? "completed" : "")));
+  }
+
+  function useLocation(kind) {
+    // Explicit action in the editable form. Never link an article silently.
+    const link = new URL(location.href);
+    link.hash = "";
+    link.search = "";
+    const field = draftFields(kind)[kind === "words" ? "source_url" : "url"];
+    if (!field || field.value.trim() || !isAimDailyFeedPage() || (kind === "reading" && isStaleReadingForm())) {
+      toast("Check or edit the source URL. / 请手填或核对来源网址。");
+      return;
+    }
+    field.value = link.href;
+    if (kind === "words") wordDraft = Object.freeze({...wordDraft, source_url: field.value});
+    else readingDrafts.set(state.readingFormRoute, Object.freeze({...readingDrafts.get(state.readingFormRoute), url:field.value}));
+    field.focus();
+    field.select();
+  }
+
+  function checkedLink(raw) {
+    if (!raw) return "";
+    try {
+      const url = new URL(raw);
+      if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) return raw;
+    } catch {}
+    return null;
+  }
+
+  const settingSequence = {focus:0, recall:0};
+  const settingVersions = {focus:0, recall:0};
+
+  async function syncSetting(key, sequence) {
+    const current = await STORE.readSetting(key);
+    if (sequence !== settingSequence[key] || current.settings_revision < settingVersions[key]) return;
+    settingVersions[key] = current.settings_revision;
+    state.settings[key] = current.value;
+    applyModes();
   }
 
   async function setSetting(key, value) {
-    await STORE.updateSetting(key, Boolean(value));
-    state.settings[key] = value;
-    applyModes();
-    renderPanel();
+    const sequence = ++settingSequence[key];
+    try {
+      await STORE.updateSetting(key, Boolean(value));
+      await syncSetting(key, sequence);
+    } catch {
+      if (sequence !== settingSequence[key]) return;
+      await syncSetting(key, sequence).catch(() => {});
+      toast("Setting not confirmed. / 设置未确认，请重新打开核对。");
+    }
   }
 
   function applyModes() {
@@ -1263,7 +1423,33 @@
     const panel = document.getElementById("aimread-panel");
     const open = typeof force === "boolean" ? force : !panel.classList.contains("aimread-open");
     panel.classList.toggle("aimread-open", open);
+    const trigger = document.getElementById("aimread-toolbar")?.querySelector("button");
+    trigger?.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      if (state.reviewSidecarOpen) closeReviewSidecar();
+      trigger?.focus({ preventScroll: true });
+      return;
+    }
+    panel.querySelector('[data-action="close-panel"]')?.focus?.({ preventScroll: true });
+    if (hasPanelDraft() && !isStaleReadingForm()) {
+      if (state.selectedTab === "reading") syncReadingSaveControl();
+      else if (state.selectedTab === "words") syncWordSaveControl();
+      return;
+    }
     if (open) renderPanel();
+  }
+
+  function hasPanelDraft() {
+    if (state.selectedTab === "reading") return hasReadingDraft();
+    if (state.selectedTab !== "words") return false;
+    return Array.from(body()?.querySelectorAll("form input, form textarea, form select") || [])
+      .some(field => field.tagName === "SELECT"
+        ? Array.from(field.options).some(option => option.selected !== option.defaultSelected)
+        : field.value !== field.defaultValue);
+  }
+
+  function refreshPanelAfterCapture() {
+    if (!hasPanelDraft()) renderPanel();
   }
 
   function renderPanel() {
@@ -1308,7 +1494,7 @@
       .filter(task => isLearningReviewTask(task) && !task.reviewed && !task.archived)
       .filter(task => Boolean(findTaskItemInData(task, data)))
       .sort(sortTasks);
-    dedupeReviewTasks(open, data).forEach(task => {
+    STORE.distinctReviewTasks(open).forEach(task => {
       const due = new Date(task.review_due_date);
       if (!Number.isFinite(due.getTime())) return;
       const date = STORE.dateKey(due);
@@ -1370,7 +1556,7 @@
 
   function renderToday() {
     const stats = STORE.statsForDate(state.data);
-    const article = getArticleStats();
+    const article = !isHomeWithoutArticle();
     const todayLearningMinutes = todayLearningMinutesForDate(state.data, STORE.dateKey());
     const savedCards = profileRows("words").filter(item => !item.archived_at).length;
     const dueReviewCount = tasksByStatus().due.length;
@@ -1379,17 +1565,18 @@
     const savedTrend = savedCardsTrendValues();
     const learningTimeTrend = learningTimeTrendValues();
     body().innerHTML = `
+      <div class="aimread-actions aimread-home-actions">
+        ${article ? `<button class="aimread-primary-action aimread-bilingual-control" type="button" data-action="save-reading" aria-label="Reading / 填写阅读记录">${bilingualLabelHtml("Reading")}</button>` : ""}
+        <button class="aimread-bilingual-control${article ? "" : " aimread-primary-action"}" type="button" data-action="open-review-sidecar" aria-label="${escapeAttr(bilingualAccessibleName(`Review Queue, ${dueReviewCount}`, `复习队列，${dueReviewCount}`))}">${bilingualLabelHtml("Review Queue")}<span class="aimread-home-action-meta" aria-hidden="true">${dueReviewCount}</span></button>
+        <button class="aimread-bilingual-control" type="button" data-tab="words" aria-label="${escapeAttr(bilingualAccessibleName("Manual Add"))}">${bilingualLabelHtml("Manual Add")}</button>
+        <button class="aimread-bilingual-control" type="button" data-tab="reading" aria-label="${escapeAttr(bilingualAccessibleName("Reading History"))}">${bilingualLabelHtml("Reading History")}</button>
+        ${article ? "" : `<p class="aimread-context">${HOME_READING_HINT}</p>`}
+      </div>
       <div class="aimread-metrics aimread-metrics--concept">
         <div class="aimread-metric"><div class="aimread-metric-copy"><span>Today exposure</span><strong>${stats.reading_words}</strong></div>${sparklineSvg(exposureTrend, 62, 26, "Exposure words over the last 7 days", "aimread-sparkline-primary")}</div>
         <div class="aimread-metric"><div class="aimread-metric-copy"><span>Due reviews</span><strong>${dueReviewCount}</strong></div>${sparklineSvg(reviewTrend, 62, 26, "Review workload for the next 7 days", "aimread-sparkline-primary")}</div>
         <div class="aimread-metric"><div class="aimread-metric-copy"><span>Saved cards</span><strong>${savedCards}</strong></div>${sparklineSvg(savedTrend, 62, 26, "New saved cards over the last 7 days", "aimread-sparkline-success")}</div>
         <div class="aimread-metric"><div class="aimread-metric-copy"><span>Today Learning Total Time</span><strong>${escapeHtml(formatFriendsLearningTime(todayLearningMinutes))}</strong></div>${sparklineSvg(learningTimeTrend, 62, 26, "Learning time over the last 7 days", "aimread-sparkline-primary")}</div>
-      </div>
-      <div class="aimread-actions aimread-home-actions">
-        <button class="aimread-primary-action aimread-bilingual-control" type="button" data-action="save-reading" aria-label="${escapeAttr(bilingualAccessibleName(`Save Reading, ${article.word_count} estimated words`, `保存阅读记录，预估 ${article.word_count} 词`))}">${bilingualLabelHtml("Save Reading")}<span class="aimread-home-action-meta" aria-hidden="true">${article.word_count} estimated words</span></button>
-        <button class="aimread-bilingual-control" type="button" data-action="open-review-sidecar" aria-label="${escapeAttr(bilingualAccessibleName(`Review Queue, ${dueReviewCount}`, `复习队列，${dueReviewCount}`))}">${bilingualLabelHtml("Review Queue")}<span class="aimread-home-action-meta" aria-hidden="true">${dueReviewCount}</span></button>
-        <button class="aimread-bilingual-control" type="button" data-tab="words" aria-label="${escapeAttr(bilingualAccessibleName("Manual Add"))}">${bilingualLabelHtml("Manual Add")}</button>
-        <button class="aimread-bilingual-control" type="button" data-tab="reading" aria-label="${escapeAttr(bilingualAccessibleName("Reading History"))}">${bilingualLabelHtml("Reading History")}</button>
       </div>
       <details class="aimread-today-details">
         <summary class="aimread-bilingual-control" aria-label="${escapeAttr(bilingualAccessibleName("Today details"))}">${bilingualLabelHtml("Today details")}</summary>
@@ -1403,23 +1590,16 @@
           <div class="aimread-metric"><strong>${stats.reviewed_today}</strong><span>reviewed today</span></div>
         </div>
         <section class="aimread-section">
-          <h3>Current article</h3>
-          <p class="aimread-context">${escapeHtml(article.source_title)}</p>
           <div class="aimread-actions">
-            <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Save selection"))}">${bilingualLabelHtml("Save selection")}</button>
+            <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Check selection"))}">${bilingualLabelHtml("Check selection")}</button>
             <button class="aimread-bilingual-control" type="button" data-action="export-json" aria-label="${escapeAttr(bilingualAccessibleName("Export JSON"))}">${bilingualLabelHtml("Export JSON")}</button>
             <button class="aimread-bilingual-control" type="button" data-action="export-csv" aria-label="${escapeAttr(bilingualAccessibleName("Export CSV"))}">${bilingualLabelHtml("Export CSV")}</button>
           </div>
         </section>
-      </details>
-      <section class="aimread-section">
-        <h3>Backup safety</h3>
-        <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Validate JSON backup")}<input id="aimread-import-json-file" type="file" accept="application/json,.json" aria-label="${escapeAttr(bilingualAccessibleName("Validate JSON backup"))}"></label>
         <div class="aimread-actions">
-          <button class="aimread-bilingual-control" type="button" data-action="validate-import-json" aria-label="${escapeAttr(bilingualAccessibleName("Validate Import JSON"))}">${bilingualLabelHtml("Validate Import JSON")}</button>
+          <button class="aimread-bilingual-control" type="button" data-action="open-backup" aria-label="${escapeAttr(bilingualAccessibleName("Check backup"))}">${bilingualLabelHtml("Check backup")}</button>
         </div>
-        <p class="aimread-status" data-import-status>No data is imported or overwritten during validation.</p>
-      </section>
+      </details>
       <section class="aimread-section">
         <h3>Today due</h3>
         ${reviewListHtml(tasksByStatus().due.slice(0, 6))}
@@ -1437,22 +1617,15 @@
     if (!data) return [];
     const todayEnd = new Date(time);
     todayEnd.setHours(23, 59, 59, 999);
-    const byTaskId = new Map();
-    const byItemId = new Map();
-    STORE.recordsForProfile(data, "review_tasks")
+    const tasks = STORE.recordsForProfile(data, "review_tasks")
       .filter(task => isLearningReviewTask(task) && !task.reviewed && !task.archived)
       .filter(task => {
         const due = new Date(task.review_due_date).getTime();
         return Number.isFinite(due) && due <= todayEnd.getTime();
       })
       .filter(task => Boolean(findReviewSidecarItem(task, data)))
-      .sort(sortTasks)
-      .forEach(task => {
-        if (!task?.id || byTaskId.has(task.id)) return;
-        byTaskId.set(task.id, task);
-        if (!byItemId.has(task.item_id)) byItemId.set(task.item_id, task);
-      });
-    return Array.from(byItemId.values());
+      .sort(sortTasks);
+    return STORE.distinctReviewTasks(tasks);
   }
 
   function reviewSidecarEntry(task, data = state.data) {
@@ -1482,18 +1655,7 @@
     if (!text) return "";
     try {
       const parsed = new URL(text);
-      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
-    } catch {
-      return "";
-    }
-  }
-
-  function reviewSourceLabel(item, sourceUrl) {
-    const stored = firstReviewValue(item, ["source_title", "article_title", "episode_title", "show_name", "title"]);
-    if (stored && !isGenericSourceTitle(stored)) return stored;
-    if (!sourceUrl) return "";
-    try {
-      return new URL(sourceUrl).hostname.replace(/^www\./, "");
+      return !parsed.username && !parsed.password && ["http:", "https:"].includes(parsed.protocol) ? parsed.href : "";
     } catch {
       return "";
     }
@@ -1506,9 +1668,9 @@
     const meaning = firstReviewValue(item, ["translation", "meaning", "use_case"]);
     const definition = firstReviewValue(item, ["english_definition", "definition"]);
     const expression = firstReviewValue(item, ["expression"]);
-    const originalSentence = firstReviewValue(item, ["original_sentence", "source_sentence", "sentence", "context"]);
-    const sourceUrl = safeReviewSourceUrl(firstReviewValue(item, ["source_url", "article_url", "url"]));
-    const sourceLabel = reviewSourceLabel(item, sourceUrl);
+    const {sentence: originalSentence, title, url} = STORE.cardSource(item);
+    const sourceUrl = safeReviewSourceUrl(url);
+    const sourceLabel = title && !isGenericSourceTitle(title) ? title : sourceUrl;
     const exposureCount = firstReviewValue(item, ["exposure_count", "encounter_count", "encounters"]);
     const savedDate = firstReviewValue(item, ["created_at", "date"]);
 
@@ -1589,6 +1751,7 @@
     const panel = document.getElementById("aimread-panel");
     if (!sidecar || sidecar.hidden || !panel) return;
     const layout = reviewSidecarLayout(panel.getBoundingClientRect(), window.innerWidth, window.innerHeight);
+    panel.inert = layout.overlay;
     sidecar.classList.toggle("aimread-review-sidecar-overlay", layout.overlay);
     sidecar.style.left = `${layout.left}px`;
     sidecar.style.top = `${layout.top}px`;
@@ -1622,9 +1785,13 @@
     const sidecar = document.getElementById("aimread-review-sidecar");
     if (!sidecar || !state.reviewSidecarOpen) return false;
     state.reviewSidecarOpen = false;
+    state.reviewSidecarDisplayed = null;
+    state.reviewSidecarNeedsReveal = false;
     state.reviewSidecarDetailsOpen = false;
     state.reviewSidecarRevealedTaskId = "";
     sidecar.hidden = true;
+    const panel = document.getElementById("aimread-panel");
+    if (panel) panel.inert = false;
     sidecar.classList.remove("aimread-review-sidecar-open", "aimread-review-sidecar-overlay");
     globalThis.AimReadSpeech?.cancelOwnedSpeech?.();
     const trigger = state.reviewSidecarTrigger?.isConnected
@@ -1636,8 +1803,8 @@
   }
 
   function reviewSidecarCurrentEntry() {
-    const task = reviewSidecarQueue()[0];
-    return task ? reviewSidecarEntry(task) : null;
+    // Other forms can refresh state.data while this card stays on screen.
+    return state.reviewSidecarDisplayed;
   }
 
   function renderReviewSidecar() {
@@ -1646,6 +1813,7 @@
     if (!sidecar || !sidecarBody || !state.reviewSidecarOpen) return;
     const queue = reviewSidecarQueue();
     const entry = queue.length ? reviewSidecarEntry(queue[0]) : null;
+    state.reviewSidecarDisplayed = entry;
     sidecarBody.replaceChildren();
     setReviewSidecarStatus(entry ? "" : "No review cards due.");
 
@@ -1711,7 +1879,7 @@
           "data-task-id": task.id
         });
         setBilingualControlLabel(button, label);
-        button.disabled = processing;
+        button.disabled = processing || state.reviewSidecarNeedsReveal;
         actions.append(button);
       });
       card.append(wordRow, details, stages, actions);
@@ -1721,6 +1889,8 @@
       empty.textContent = "You are caught up.";
       sidecarBody.append(empty);
     }
+    // The next stage may already be due when an overdue card is graded.
+    state.reviewSidecarSessionTotal = state.reviewSidecarCompleted + queue.length;
     updateReviewSidecarProgress(queue.length);
   }
 
@@ -1769,6 +1939,11 @@
       details.hidden = false;
       state.reviewSidecarRevealedTaskId = entry.task.id;
       state.reviewSidecarDetailsOpen = true;
+      if (state.reviewSidecarNeedsReveal && !state.processingReviewIds.has(entry.task.id)) {
+        state.reviewSidecarNeedsReveal = false;
+        card.querySelectorAll(".aimread-sidecar-actions button").forEach(control => { control.disabled = false; });
+        setReviewSidecarStatus("");
+      }
     } else {
       details.hidden = true;
       state.reviewSidecarDetailsOpen = false;
@@ -1813,7 +1988,7 @@
       return;
     }
     if (!["again", "hard", "good"].includes(action)) return;
-    if (state.processingReviewIds.has(entry.task.id)) return;
+    if (state.reviewSidecarNeedsReveal || state.processingReviewIds.has(entry.task.id)) return;
 
     const taskId = entry.task.id;
     let succeeded = false;
@@ -1823,10 +1998,14 @@
     });
     setReviewSidecarStatus("Saving review…");
     try {
-      if (action === "again") await STORE.markReviewTaskAgain(taskId);
-      if (action === "hard") await STORE.markReviewTaskHard(taskId);
-      if (action === "good") await STORE.completeReviewTask(taskId);
-      await refreshData();
+      if (action === "again") await STORE.markReviewTaskAgain(taskId, entry.task);
+      if (action === "hard") await STORE.markReviewTaskHard(taskId, entry.task);
+      if (action === "good") await STORE.completeReviewTask(taskId, entry.task);
+      try { await refreshData(); } catch {
+        closeReviewSidecar();
+        toast("Review saved. Reload to see the queue. / 评分已保存，请刷新查看。");
+        return;
+      }
       state.reviewSidecarCompleted = Math.min(
         state.reviewSidecarSessionTotal,
         state.reviewSidecarCompleted + 1
@@ -1835,11 +2014,30 @@
       state.reviewSidecarDetailsOpen = false;
       succeeded = true;
       renderReviewSidecar();
-      renderPanel();
+      refreshPanelAfterCapture();
       toast(`${action[0].toUpperCase()}${action.slice(1)} saved.`);
     } catch (error) {
+      if (error.code === "STALE_REVIEW") {
+        state.reviewSidecarRevealedTaskId = "";
+        state.reviewSidecarDetailsOpen = false;
+        state.reviewSidecarNeedsReveal = true;
+        try {
+          await refreshData();
+        } catch {
+          closeReviewSidecar();
+          toast("Review changed. Please reload to refresh.");
+          return;
+        }
+        state.reviewSidecarSessionTotal = state.reviewSidecarCompleted + reviewSidecarQueue().length;
+        renderReviewSidecar();
+        refreshPanelAfterCapture();
+        setReviewSidecarStatus(state.reviewSidecarDisplayed
+          ? "Card changed. Open details before grading. / 卡片已变化，请重新查看详情。"
+          : error.message);
+        return;
+      }
       console.error("[AimReaderTracker] sidecar review action failed", error);
-      setReviewSidecarStatus("Review could not be saved. Please try again.");
+      setReviewSidecarStatus(error?.message || "Check the queue before trying again. / 请先核对复习队列。");
     } finally {
       state.processingReviewIds.delete(taskId);
       if (!succeeded) {
@@ -1851,10 +2049,11 @@
   }
 
   function renderWords(query = "") {
-    const article = getArticleStats();
+
     body().innerHTML = `
       <section class="aimread-section">
         <h3>Manual Add</h3>
+        <p class="aimread-context" role="status">Check the wording. Sources are optional. / 请核对词句，来源可留空。</p>
         <form data-manual-add-form>
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Expression / word")}<input name="word" autocomplete="off" required aria-label="${escapeAttr(bilingualAccessibleName("Expression / word"))}"></label>
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Original sentence")}<textarea name="original_sentence" rows="2" aria-label="${escapeAttr(bilingualAccessibleName("Original sentence"))}"></textarea></label>
@@ -1862,10 +2061,12 @@
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Use case")}<textarea name="use_case" rows="2" aria-label="${escapeAttr(bilingualAccessibleName("Use case"))}"></textarea></label>
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Note")}<textarea name="note" rows="2" aria-label="${escapeAttr(bilingualAccessibleName("Note"))}"></textarea></label>
           <div class="aimread-grid-2">
-            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source title")}<input name="source_title" value="${escapeAttr(article.source_title)}" aria-label="${escapeAttr(bilingualAccessibleName("Source title"))}"></label>
-            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source URL")}<input name="source_url" value="${escapeAttr(article.source_url)}" aria-label="${escapeAttr(bilingualAccessibleName("Source URL"))}"></label>
+            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source title")}<input name="source_title" autocomplete="off" aria-label="${escapeAttr(bilingualAccessibleName("Source title"))}"></label>
+            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source URL")}<input name="source_url" type="url" autocomplete="off" aria-label="${escapeAttr(bilingualAccessibleName("Source URL"))}"></label>
           </div>
           <div class="aimread-actions">
+            ${manualSourceControl()}
+            <button class="aimread-bilingual-control" type="button" data-action="discard-word" aria-label="Discard draft / 放弃词卡草稿">${bilingualLabelHtml("Discard draft")}</button>
             <button class="aimread-bilingual-control" type="submit" aria-label="${escapeAttr(bilingualAccessibleName("Save Manual Card"))}">${bilingualLabelHtml("Save Manual Card")}</button>
           </div>
         </form>
@@ -1875,11 +2076,13 @@
         <input data-word-search type="search" value="${escapeAttr(query)}" placeholder="word or expression" aria-label="${escapeAttr(bilingualAccessibleName("Search words / expressions"))}">
       </div>
       <div class="aimread-actions">
-        <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Save current selection"))}">${bilingualLabelHtml("Save current selection")}</button>
+        <button class="aimread-bilingual-control" type="button" data-action="save-selection" aria-label="${escapeAttr(bilingualAccessibleName("Check selection"))}">${bilingualLabelHtml("Check selection")}</button>
         <button class="aimread-bilingual-control" type="button" data-action="export-csv" aria-label="${escapeAttr(bilingualAccessibleName("Export CSV"))}">${bilingualLabelHtml("Export CSV")}</button>
       </div>
       <div class="aimread-word-list" data-word-results></div>
     `;
+    restoreFields("words", wordDraft);
+    syncWordSaveControl();
     renderWordResults(query);
   }
 
@@ -2002,7 +2205,7 @@
     const savedDate = wordDisplayDate(item);
     const repetitionCount = wordRepetitionCount(item);
     const detailsId = wordDetailsRegionId(item, fallbackIndex);
-    const originalSentence = item.original_sentence || item.sentence || "";
+    const {sentence: originalSentence, title, url} = STORE.cardSource(item);
     const useCase = item.use_case || item.meaning || "";
     const memoryLevel = normalizeMemoryLevel(item.memory_level || "B");
     return `
@@ -2032,8 +2235,8 @@
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Use case")}<textarea name="use_case" rows="2" aria-label="${escapeAttr(bilingualAccessibleName("Use case"))}">${escapeHtml(useCase)}</textarea></label>
           <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Note")}<textarea name="note" rows="2" aria-label="${escapeAttr(bilingualAccessibleName("Note"))}">${escapeHtml(item.note || "")}</textarea></label>
           <div class="aimread-grid-2">
-            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source title")}<input name="source_title" value="${escapeAttr(item.source_title || "")}" aria-label="${escapeAttr(bilingualAccessibleName("Source title"))}"></label>
-            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source URL")}<input name="source_url" value="${escapeAttr(item.source_url || "")}" aria-label="${escapeAttr(bilingualAccessibleName("Source URL"))}"></label>
+            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source title")}<input name="source_title" value="${escapeAttr(title)}" aria-label="${escapeAttr(bilingualAccessibleName("Source title"))}"></label>
+            <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source URL")}<input name="source_url" value="${escapeAttr(url)}" aria-label="${escapeAttr(bilingualAccessibleName("Source URL"))}"></label>
           </div>
           <div class="aimread-actions">
             <button class="aimread-bilingual-control" type="submit" aria-label="${escapeAttr(bilingualAccessibleName("Save Card"))}">${bilingualLabelHtml("Save Card")}</button>
@@ -2048,9 +2251,25 @@
     `;
   }
 
+  function isHomeWithoutArticle() {
+    return /^\/home\/?$/i.test(location.pathname);
+  }
+
+  function manualSourceControl() {
+    return isAimDailyFeedPage() ? `<button type="button" class="aimread-bilingual-control" data-action="use-location" aria-label="Use this URL / 填入当前网址">${bilingualLabelHtml("Use this URL")}</button>` : "";
+  }
+
+  function isStaleReadingForm() {
+    return state.selectedTab === "reading" && state.readingFormRoute !== currentRouteIdentity();
+  }
+
+  function hasReadingDraft() {
+    return readingDrafts.has(state.readingFormRoute);
+  }
+
   function renderReading() {
-    refreshArticleRoot();
-    const article = getArticleStats();
+    state.readingFormRoute = currentRouteIdentity();
+    const article = !isHomeWithoutArticle();
     const timingStatus = readingTimingStatus();
     const history = profileRows("reading_sessions")
       .filter(item => !item.archived_at)
@@ -2058,24 +2277,28 @@
       .slice(0, 20);
     body().innerHTML = `
       <section class="aimread-section">
-        <h3>Save reading session</h3>
-        <div class="aimread-field aimread-bilingual-field">
-          <label>${bilingualLabelHtml("Title")}</label>
-          <input id="aimread-reading-title" value="${escapeAttr(article.source_title)}" aria-label="${escapeAttr(bilingualAccessibleName("Title"))}">
-        </div>
-        <div class="aimread-field">
-          <label>Estimated words (manual edit overrides estimate)</label>
-          <input id="aimread-reading-count" type="number" min="0" value="${article.word_count}" aria-label="${escapeAttr(bilingualAccessibleName("Estimated words (manual edit overrides estimate)", "预估词数（手动修改优先）"))}">
-        </div>
-        ${articleMetadataSummaryHtml(article)}
-        <div class="aimread-field">
-          <label>Reading time minutes (manual edit overrides measured time)</label>
-          <input id="aimread-reading-time" type="number" min="0" step="1" value="${article.reading_time}" aria-label="${escapeAttr(bilingualAccessibleName("Reading time minutes (manual edit overrides measured time)", "阅读时长（手动修改优先）"))}">
+        ${article ? `<h3>Save reading session</h3>
+        <p class="aimread-context">Check the article and enter its details. / 请核对原文并手填，链接可留空。</p>
+        <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Title")}
+          <input id="aimread-reading-title" autocomplete="off" aria-label="Title / 标题" required>
+        </label>
+        <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Source URL")}
+          <input id="aimread-reading-url" type="url" autocomplete="off" aria-label="Source URL / 来源网址">
+        </label>
+        ${manualSourceControl()}
+        <div class="aimread-grid-2">
+          <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Total words")}
+            <input id="aimread-reading-count" type="number" min="1" aria-label="Total words / 文章总词数" required>
+          </label>
+          <label class="aimread-field aimread-bilingual-field">${bilingualLabelHtml("Minutes")}
+            <input id="aimread-reading-time" type="number" min="0" step="any" aria-label="Minutes / 阅读分钟数">
+          </label>
         </div>
         <p class="aimread-status aimread-reading-timer-status" data-reading-timer-status data-state="${escapeAttr(timingStatus.state)}">${escapeHtml(timingStatus.text)}</p>
         <div class="aimread-field aimread-bilingual-field">
           <label>${bilingualLabelHtml("Reading progress %")}</label>
-          <input id="aimread-reading-progress" type="number" min="0" max="100" step="1" value="${formatProgressInputValue(article.progress_percent)}" aria-label="${escapeAttr(bilingualAccessibleName("Reading progress %"))}">
+          <input id="aimread-reading-progress" type="number" min="0" max="100" step="0.1" required aria-describedby="aimread-progress-help" aria-label="${escapeAttr(bilingualAccessibleName("Reading progress %"))}">
+          <small id="aimread-progress-help" role="status">${PROGRESS_REQUIRED}</small>
         </div>
         <div class="aimread-field aimread-bilingual-field">
           <label>${bilingualLabelHtml("Reading round")}</label>
@@ -2090,14 +2313,17 @@
           </select>
         </div>
         <div class="aimread-actions">
+          <button type="button" class="aimread-bilingual-control" data-action="discard-reading" aria-label="Discard draft / 放弃阅读草稿">${bilingualLabelHtml("Discard draft")}</button>
           <button class="aimread-bilingual-control" type="button" data-action="save-reading" aria-label="${escapeAttr(bilingualAccessibleName("Save reading record"))}">${bilingualLabelHtml("Save reading record")}</button>
-        </div>
+        </div>` : `<p class="aimread-context">${HOME_READING_HINT}</p>`}
       </section>
       <section class="aimread-section">
         <h3>Reading history</h3>
         ${history.length ? history.map(readingRowHtml).join("") : `<div class="aimread-empty">No reading sessions yet.</div>`}
       </section>
     `;
+    restoreFields("reading", readingDrafts.get(state.readingFormRoute));
+    syncReadingSaveControl();
   }
 
   function readingRowHtml(item) {
@@ -2788,6 +3014,11 @@
   function renderReviews() {
     const groups = tasksByStatus();
     const rows = groups[state.reviewFilter] || groups.due;
+    const displayed = new Map(rows.filter(task => !task.reviewed).map(task => [task.id, task]));
+    for (const id of state.revealedReviewIds) {
+      if (!displayed.has(id) || displayed.get(id) !== state.renderedReviewTasks.get(id)) state.revealedReviewIds.delete(id);
+    }
+    state.renderedReviewTasks = displayed;
     const stageCounts = reviewStageCounts(groups.due);
     const panelBody = body();
     panelBody.innerHTML = "";
@@ -2825,7 +3056,7 @@
     const item = findTaskItem(task);
     const revealed = state.revealedReviewIds.has(task.id) || task.reviewed;
     const useCase = item?.use_case || item?.meaning || item?.note || "Recall the word or expression before revealing.";
-    const originalSentence = item?.original_sentence || item?.sentence || item?.context || "";
+    const originalSentence = STORE.cardSource(item).sentence;
     const mySentence = item?.my_sentence || "";
     return `
       <article class="aimread-review-card">
@@ -2868,43 +3099,10 @@
       return reviewed >= start && reviewed <= todayEnd;
     });
     return {
-      due: dedupeReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() <= todayEnd).sort(sortTasks)),
-      overdue: dedupeReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() < start).sort(sortTasks)),
-      done: dedupeReviewTasks(done.sort(sortTasks))
+      due: STORE.distinctReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() <= todayEnd).sort(sortTasks)),
+      overdue: STORE.distinctReviewTasks(open.filter(task => new Date(task.review_due_date).getTime() < start).sort(sortTasks)),
+      done: STORE.distinctReviewTasks(done.sort(sortTasks))
     };
-  }
-
-  function dedupeReviewTasks(tasks, data = state.data) {
-    const byId = new Map();
-    tasks.forEach(task => {
-      if (task?.id && !byId.has(task.id)) byId.set(task.id, task);
-    });
-    const byItem = new Map();
-    for (const task of byId.values()) {
-      const key = !task.reviewed && !task.archived && task.item_id
-        ? `${task.item_type}:${task.item_id}:open`
-        : task.id;
-      if (!byItem.has(key)) byItem.set(key, task);
-    }
-    const byCard = new Map();
-    for (const task of byItem.values()) {
-      const item = findTaskItemInData(task, data);
-      const cardKey = reviewCardDedupeKey(task, item);
-      const key = !task.reviewed && !task.archived
-        ? `${cardKey}:open`
-        : task.id;
-      if (!byCard.has(key)) byCard.set(key, task);
-    }
-    return Array.from(byCard.values());
-  }
-
-  function reviewCardDedupeKey(task, item) {
-    const expression = STORE.normalizeWord(item?.expression || item?.word || "");
-    const sentence = cleanText(item?.original_sentence || item?.sentence || item?.context || "").toLowerCase();
-    const sourceUrl = cleanText(item?.source_url || "").toLowerCase();
-    return expression
-      ? `${task.item_type}:${expression}:${sentence || sourceUrl}`
-      : `${task.item_type}:${task.item_id}`;
   }
 
   function reviewStageCounts(tasks) {
@@ -2937,72 +3135,99 @@
     return ["A", "B", "C"].includes(value) ? value : "B";
   }
 
-  async function saveSelection() {
-    const meta = selectionMeta();
-    await saveSelectionText(meta.text, meta);
+  function saveSelection() {
+    return saveSelectionText("");
   }
 
-  async function saveSelectionText(text, meta = selectionMeta()) {
-    const word = cleanText(text || meta.text);
-    if (!word || !/[A-Za-z]/.test(word)) {
-      toast("Select an English word, phrase, or sentence first.");
-      return;
+  function openWordDraft(payload) {
+    if (!payload?.word) {
+      toast("Check the article and select the text again. / 请核对原文后重新选词。");
+      return false;
     }
-    try {
-      const source = sourceMeta();
-      const result = await STORE.saveWord({
-        word,
-        sentence: meta.sentence,
-        context: meta.context,
-        source_title: source.source_title,
-        source_url: source.source_url
-      });
-      await refreshData();
-      renderPanel();
-      highlightSavedWords();
-      hideSelectionPop();
-      toast(result.duplicate ? "Already saved today. Existing card merged / count updated." : "Saved with D0 review task.");
-    } catch (error) {
-      if (handleExtensionContextError(error)) return;
-      console.error("[AimReaderTracker] save selection failed", error);
-      toast(error.message || "Save failed.");
+    hideSelectionPop();
+    const previous = Boolean(wordDraft);
+    if (!previous) {
+      wordDraft = Object.freeze({word: payload.word, original_sentence: payload.original_sentence || ""});
     }
+    state.selectedTab = "words";
+    renderPanel();
+    if (!document.getElementById("aimread-panel").classList.contains("aimread-open")) togglePanel(true);
+    draftFields("words").word?.focus();
+    toast(previous ? "Finish the open card first. / 已保留原词卡，请先处理草稿。" :
+      "Review the sentence before saving. / 请核对原句后保存。");
+    return !previous;
+  }
+
+  async function saveSelectionText(text) {
+    return openWordDraft(selectionPayload(text));
+  }
+
+  function syncWordSaveControl() {
+    const submit = body()?.querySelector("[data-manual-add-form]")?.querySelector('[type="submit"]');
+    if (submit) submit.disabled = Boolean(submittingWord);
+    if (wordNotice && document.getElementById("aimread-panel")?.classList.contains("aimread-open")) {
+      toast(wordNotice);
+      wordNotice = "";
+    }
+  }
+
+  async function refreshSavedRecord(collection, id) {
+    // A late snapshot from another draft cannot roll back a newer revision.
+    const data = await STORE.getData();
+    if (STORE.getStorageRevision(data) >= STORE.getStorageRevision(state.data)) state.data = data;
+    return state.data[collection].some(row => row.id === id);
   }
 
   async function saveManualWord(form) {
-    const word = formValue(form, "word");
+    if (submittingWord || state.selectedTab !== "words" ||
+        form !== body()?.querySelector("[data-manual-add-form]")) return;
+    const submitted = wordDraft;
+    if (!submitted || !matchesDraft("words", submitted)) {
+      toast("Check your entries before saving. / 请重新核对填写内容。");
+      return;
+    }
+    const word = cleanText(submitted.word);
     if (!word || !/[A-Za-z]/.test(word)) {
       toast("Manual card needs an English word or expression.");
       return;
     }
-
-    const originalSentence = formValue(form, "original_sentence");
-    const useCase = formValue(form, "use_case");
-    try {
-      const source = sourceMeta(formValue(form, "source_title"), formValue(form, "source_url"));
-      const result = await STORE.saveWord({
-        word,
-        expression: word,
-        original_sentence: originalSentence,
-        sentence: originalSentence,
-        context: originalSentence,
-        my_sentence: formValue(form, "my_sentence"),
-        use_case: useCase,
-        meaning: useCase,
-        note: formValue(form, "note"),
-        source_title: source.source_title,
-        source_url: source.source_url
-      });
-      await refreshData();
-      state.selectedTab = "words";
-      renderPanel();
-      highlightSavedWords();
-      toast(result.duplicate ? "Already saved today. Existing card merged / count updated." : "Manual card saved.");
-    } catch (error) {
-      if (handleExtensionContextError(error)) return;
-      console.error("[AimReaderTracker] manual card save failed", error);
-      toast(error.message || "Manual card save failed.");
+    const originalSentence = cleanText(submitted.original_sentence);
+    const useCase = cleanText(submitted.use_case);
+    const url = checkedLink(cleanText(submitted.source_url));
+    if (url === null) {
+      toast("Use an HTTP(S) link or leave it blank. / 请核对链接或留空。");
+      return;
     }
+    submittingWord = submitted;
+    syncWordSaveControl();
+    let result, refreshed = false;
+    try {
+      result = await STORE.saveWord({
+        word, expression: word, original_sentence: originalSentence, sentence: originalSentence,
+        context: originalSentence, my_sentence: cleanText(submitted.my_sentence), use_case: useCase,
+        meaning: useCase, note: cleanText(submitted.note), source_title: cleanText(submitted.source_title), source_url: url
+      });
+      if (result?.item?.id) refreshed = await refreshSavedRecord("words", result.item.id);
+    } catch (error) {
+      if (submittingWord === submitted && String(error?.message).includes("Extension context invalidated")) {
+        handleExtensionContextError(error);
+      }
+    }
+    if (submittingWord !== submitted) return;
+    submittingWord = null;
+    const committed = Boolean(result?.item?.id);
+    if (committed && wordDraft === submitted) wordDraft = null;
+    const message = !committed
+      ? "Save not confirmed. Check saved cards. / 保存未确认，请先核对词卡。"
+      : !refreshed ? "Saved. Reload to check cards. / 已保存，请刷新核对词卡。"
+      : wordDraft ? "Saved. Later edits are unsaved. / 已保存，新编辑尚未提交。"
+      : result.duplicate ? "Card updated. / 已更新词卡。" : "Manual card saved. / 已保存词卡。";
+    wordNotice = trimText(word, 32) + " · " + message;
+    if (state.selectedTab === "words") {
+      if (committed && !wordDraft) renderPanel();
+      else syncWordSaveControl();
+    }
+    if (committed) highlightSavedWords();
   }
 
   async function saveWordCardEdit(form) {
@@ -3019,6 +3244,11 @@
       return;
     }
 
+    const url = checkedLink(formValue(form, "source_url"));
+    if (url === null) {
+      toast("Use an HTTP(S) link or leave it blank. / 请核对链接或留空。");
+      return;
+    }
     const originalSentence = formValue(form, "original_sentence");
     const useCase = formValue(form, "use_case");
     try {
@@ -3035,7 +3265,7 @@
         meaning: useCase,
         note: formValue(form, "note"),
         source_title: formValue(form, "source_title"),
-        source_url: formValue(form, "source_url")
+        source_url: url
       });
       await refreshData();
       renderPanel();
@@ -3047,92 +3277,107 @@
     }
   }
 
+  function syncReadingSaveControl() {
+    const page = state.readingFormRoute;
+    const button = document.querySelector('#aimread-panel [data-action="save-reading"]');
+    if (button) button.disabled = readingSaves.has(page);
+    updateReadingTimingStatus();
+    if (readingNotices.has(page) && page === currentRouteIdentity() &&
+        document.getElementById("aimread-panel")?.classList.contains("aimread-open")) {
+      toast(readingNotices.get(page));
+      readingNotices.delete(page);
+    }
+  }
+
   async function saveReading() {
-    refreshArticleRoot();
-    const article = getArticleStats();
-    const title = valueOf("aimread-reading-title") || article.source_title;
-    const source = sourceMeta(title, article.source_url);
-    const word_count = Number(valueOf("aimread-reading-count") || article.word_count);
-    const autoMinutes = estimateReadingMinutes(word_count);
-    const timeInput = document.getElementById("aimread-reading-time");
-    const timeEdited = timeInput?.dataset.durationEdited === "true";
-    const rawReadingTime = valueOf("aimread-reading-time");
-    const parsedReadingTime = Number(rawReadingTime);
-    const manualDurationValid = Boolean(
-      timeEdited && rawReadingTime !== "" && Number.isFinite(parsedReadingTime) && parsedReadingTime >= 0
-    );
-    const durationPayload = buildReadingDurationPayload({
-      manualDurationValid,
-      manualMinutes: parsedReadingTime,
-      estimateMinutes: autoMinutes,
-      snapshot: safeReadingActivitySnapshot()
-    });
-    const reading_round = valueOf("aimread-reading-round");
-    const completion_status = valueOf("aimread-reading-status") || "completed";
-    const progressInput = document.getElementById("aimread-reading-progress");
-    const progressEdited = progressInput?.dataset.progressEdited === "true";
-    const detectedProgress = normalizeProgressPercent(article.progress_percent);
-    const inputProgress = normalizeProgressPercent(valueOf("aimread-reading-progress"));
-    const manualProgress = progressEdited && inputProgress !== null;
-    const progress_percent = manualProgress ? inputProgress : (inputProgress ?? detectedProgress);
-    const progress_percent_source = manualProgress ? "manual" : (article.progress_percent_source || "unknown");
-    const previousProgressMax = previousProgressMaxForSource({ ...article, ...source });
-    const end_percent = progress_percent;
-    const start_percent = end_percent !== null
-      ? (end_percent > previousProgressMax ? previousProgressMax : end_percent)
-      : null;
-    const progress_max_percent = end_percent !== null ? Math.max(previousProgressMax, end_percent) : previousProgressMax;
-    const last_position_percent = end_percent;
-    const words_read_estimated = estimateWordsReadFromProgress(article.article_total_words, start_percent, end_percent);
-    const hasExposureInterval = start_percent !== null && end_percent !== null;
-    const exposure_start_percent = hasExposureInterval ? Math.min(start_percent, end_percent) : null;
-    const exposure_end_percent = hasExposureInterval ? Math.max(start_percent, end_percent) : null;
-    const exposure_words_estimated = estimateWordsReadFromProgress(
-      article.article_total_words || article.total_words,
-      exposure_start_percent,
-      exposure_end_percent
-    );
-    if (!word_count) {
-      toast("Word count is 0. Enter it manually if detection failed.");
+    if (isHomeWithoutArticle()) return;
+    if (state.selectedTab === "today" || isStaleReadingForm()) {
+      state.selectedTab = "reading";
+      renderPanel();
+      readingField("title")?.focus();
       return;
     }
-    const result = await commitReadingSession({
-      source_title: source.source_title,
-      source_url: source.source_url,
-      source_author_line: article.source_author_line,
-      estimated_read_minutes: article.estimated_read_minutes,
-      article_total_words: article.article_total_words,
-      article_total_words_source: article.article_total_words_source,
-      article_id: article.article_id,
-      category_id: article.category_id,
-      source_title_en: article.source_title_en,
-      source_display_name: article.source_display_name,
-      chapter_number: article.chapter_number,
-      total_words: article.total_words,
-      source_type: article.source_type,
-      episode_id: article.episode_id,
-      season: article.season,
-      episode: article.episode,
-      word_count,
-      ...durationPayload,
-      progress_percent,
-      progress_percent_source,
-      start_percent,
-      end_percent,
-      progress_max_percent,
-      last_position_percent,
-      words_read_estimated,
-      new_progress_words: words_read_estimated,
-      exposure_start_percent,
-      exposure_end_percent,
-      exposure_words_estimated,
-      reading_round,
-      completion_status
+    if (state.selectedTab !== "reading") return;
+    const page = state.readingFormRoute;
+    if (readingSaves.has(page)) return;
+    const submitted = readingDrafts.get(page);
+    if (!matchesDraft("reading", submitted)) {
+      toast("Check your entries before saving. / 请重新核对填写内容。");
+      return;
+    }
+    const payload = readingSessionPayload(submitted);
+    if (!payload) return;
+    const id = payload.article_id ? " [" + trimText(payload.article_id, 16) + "]" : "";
+    const label = trimText(payload.source_title, 32) + id + " · " + formatProgressPercent(payload.progress_percent) + "%";
+    const save = Object.freeze({ submitted, label });
+    readingSaves.set(page, save);
+    syncReadingSaveControl();
+    let committed = false, refreshed = false;
+    try {
+      const result = await commitReadingSession(payload, submitted);
+      committed = true;
+      refreshed = await refreshSavedRecord("reading_sessions", result.item.id);
+    } catch (error) {
+      if (String(error?.message).includes("Extension context invalidated")) handleExtensionContextError(error);
+    }
+    if (readingSaves.get(page) !== save) return;
+    readingSaves.delete(page);
+    // Keep every field as the editing base until this point. Compare object
+    // identity so even a discarded and retyped identical draft survives.
+    if (committed && readingDrafts.get(page) === save.submitted) readingDrafts.delete(page);
+    const message = !committed
+      ? "Save not confirmed. Check history. / 保存未确认，请先检查历史。"
+      : !refreshed ? "Saved. Reload to check history. / 已保存，请刷新核对历史。"
+      : readingDrafts.has(page) ? "Saved. Later edits are unsaved. / 已保存，新编辑尚未提交。"
+      : "Reading session saved. / 已保存阅读记录。";
+    readingNotices.set(page, label + " · " + message);
+    if (state.selectedTab !== "reading" || state.readingFormRoute !== page || isStaleReadingForm()) return;
+    if (committed && !readingDrafts.has(page)) renderPanel();
+    else syncReadingSaveControl();
+  }
+
+  function readingSessionPayload(draft = {}) {
+    // Read only what was explicitly entered. No title, URL, progress, count
+    // or timer from the page can become part of the saved article.
+    function invalid(key, hint) { readingField(key)?.focus(); toast(hint); }
+    const title = cleanText(draft.title);
+    const url = checkedLink(cleanText(draft.url));
+    const count = Number(draft.count);
+    const minutes = Number(draft.time);
+    const progress = Number(draft.progress);
+    if (!title) return invalid("title", "Enter a title. / 请填写文章标题。");
+    if (url === null) return invalid("url", "Check the URL or leave it blank. / 请核对网址或留空。");
+    if (!Number.isSafeInteger(count) || count <= 0) return invalid("count", "Enter total words. / 请填写文章总词数。");
+    if (draft.time && (!Number.isFinite(minutes) || minutes < 0 || !Number.isSafeInteger(Math.round(minutes * 60000)))) {
+      return invalid("time", "Check the minutes. / 请核对分钟数。");
+    }
+    if (!draft.progress?.trim() || !Number.isFinite(progress) || progress < 0 || progress > 100) return invalid("progress", PROGRESS_REQUIRED);
+    const source = {source_title: title, source_url: url, article_id:""};
+    if (url) {
+      const parsed = new URL(url);
+      const match = /^(?:www\.)?aim-read\.top$/i.test(parsed.hostname) &&
+        parsed.pathname.match(/^\/daily-feed\/([^/]+)\/?$/i);
+      if (match) {
+        try { source.article_id = decodeURIComponent(match[1]); }
+        catch { return invalid("url", "Check the article ID. / 请核对文章链接。"); }
+        source.source_type = "aim_daily_feed";
+      }
+    }
+    const duration = buildReadingDurationPayload({
+      manualDurationValid: Boolean(draft.time), manualMinutes: minutes, estimateMinutes: estimateReadingMinutes(count)
     });
-    await refreshData();
-    state.selectedTab = "reading";
-    renderPanel();
-    toast(result?.updated ? "Reading session updated." : "Reading session saved.");
+    const end = normalizeProgressPercent(progress);
+    const previous = previousProgressMaxForSource(source);
+    const start = Math.min(end, previous);
+    const words = estimateWordsReadFromProgress(count, start, end);
+    return {
+      ...source, ...duration, word_count:count, article_total_words:count, article_total_words_source:"manual",
+      total_words:count, progress_percent:end, progress_percent_source:"manual",
+      start_percent:start, end_percent:end, progress_max_percent:Math.max(previous,end), last_position_percent:end,
+      words_read_estimated:words, new_progress_words:words, exposure_start_percent:start,
+      exposure_end_percent:end, exposure_words_estimated:words,
+      reading_round:cleanText(draft.round), completion_status:draft.status || "completed"
+    };
   }
 
   function friendsLocalDate() {
@@ -3310,15 +3555,17 @@
       return { ok: false, validation_error: validation.error };
     }
     const payload = validation.payload;
-    if (friendsDuplicateExists(payload) && !confirm(
-      `${payload.show_name} S${pad(payload.season)}E${pad(payload.episode)} Round ${payload.round} already exists.\n\nAdd another separate learning session?`
-    )) {
-      return { ok: false, cancelled: true };
-    }
-
     setFriendsAddSaving(true);
+    let saved = false;
     try {
+      if (friendsDuplicateExists(payload, await STORE.getData()) && !confirm(
+        `${payload.show_name} S${pad(payload.season)}E${pad(payload.episode)} Round ${payload.round} already exists.\n\nAdd another separate learning session?`
+      )) {
+        setFriendsAddSaving(false);
+        return { ok: false, cancelled: true };
+      }
       const result = await STORE.saveVideoSession(payload);
+      saved = true;
       await refreshData();
       const episodeKey = friendsEpisodeKey({
         profile_id: STORE.getActiveProfileId(state.data),
@@ -3350,6 +3597,10 @@
       return { ok: true, result };
     } catch (error) {
       setFriendsAddSaving(false);
+      if (saved) {
+        toast("Saved. Reload to check Friends. / 已保存，请刷新核对 Friends。");
+        return { ok:true, refreshed:false };
+      }
       if (!handleExtensionContextError(error)) toast(error?.message || "Friends session save failed.");
       return { ok: false, error };
     }
@@ -3531,12 +3782,13 @@
   async function handleReviewAction(button) {
     const taskId = button.dataset.taskId;
     const action = button.dataset.reviewAction;
+    if (!state.renderedReviewTasks.has(taskId)) return;
     if (action === "reveal") {
       state.revealedReviewIds.add(taskId);
       renderPanel();
       return;
     }
-    if (state.processingReviewIds.has(taskId)) return;
+    if (!state.revealedReviewIds.has(taskId) || state.processingReviewIds.has(taskId)) return;
     state.processingReviewIds.add(taskId);
     button.closest(".aimread-review-card")?.querySelectorAll("[data-review-action]").forEach(item => {
       item.disabled = true;
@@ -3552,10 +3804,11 @@
 
   async function markReviewGood(taskId) {
     try {
-      const task = profileRows("review_tasks").find(item => item.id === taskId);
+      const task = state.renderedReviewTasks.get(taskId);
+      if (!task || !state.revealedReviewIds.has(taskId)) return;
       const beforeStage = task?.review_stage || "";
       const item = task ? findTaskItem(task) : null;
-      await STORE.completeReviewTask(taskId);
+      await STORE.completeReviewTask(taskId, task);
       const next = nextReviewStage(beforeStage, item);
       state.revealedReviewIds.delete(taskId);
       await refreshData();
@@ -3564,16 +3817,28 @@
       toast(next ? `Good. Next: ${next}.` : "Good. Item archived.");
     } catch (error) {
       if (handleExtensionContextError(error)) return;
+      if (error.code === "STALE_REVIEW") return refreshStaleReview(taskId, error);
       console.error("[AimReaderTracker] review good failed", error);
       toast(error.message || "Review failed.");
     }
   }
 
+  async function refreshStaleReview(taskId, error) {
+    state.revealedReviewIds.delete(taskId);
+    try {
+      await refreshData();
+      renderPanel();
+      toast(error.message);
+    } catch {
+      toast("Review changed. Please reload to refresh.");
+    }
+  }
+
   async function markReviewHard(taskId) {
     try {
-      const task = profileRows("review_tasks").find(item => item.id === taskId);
+      const task = state.renderedReviewTasks.get(taskId);
       if (!task) throw new Error("Review task not found.");
-      await STORE.markReviewTaskHard(task.id);
+      await STORE.markReviewTaskHard(task.id, task);
       state.revealedReviewIds.delete(taskId);
       await refreshData();
       renderPanel();
@@ -3581,6 +3846,7 @@
       toast(`Hard. Kept ${task.review_stage}, scheduled sooner.`);
     } catch (error) {
       if (handleExtensionContextError(error)) return;
+      if (error.code === "STALE_REVIEW") return refreshStaleReview(taskId, error);
       console.error("[AimReaderTracker] review hard failed", error);
       toast(error.message || "Could not mark hard.");
     }
@@ -3588,9 +3854,9 @@
 
   async function markReviewAgain(taskId) {
     try {
-      const task = profileRows("review_tasks").find(item => item.id === taskId);
+      const task = state.renderedReviewTasks.get(taskId);
       if (!task) throw new Error("Review task not found.");
-      await STORE.markReviewTaskAgain(task.id);
+      await STORE.markReviewTaskAgain(task.id, task);
       state.revealedReviewIds.delete(taskId);
       await refreshData();
       renderPanel();
@@ -3598,6 +3864,7 @@
       toast("Again. Moved to D1 / tomorrow.");
     } catch (error) {
       if (handleExtensionContextError(error)) return;
+      if (error.code === "STALE_REVIEW") return refreshStaleReview(taskId, error);
       console.error("[AimReaderTracker] review again failed", error);
       toast(error.message || "Could not mark again.");
     }
@@ -3742,7 +4009,7 @@
   }
 
   async function handleWordPickerClick(event) {
-    if (!state.wordPickerEnabled) return;
+    if (!state.wordPickerEnabled || !event.isTrusted) return;
     if (event.target.closest?.("#aimread-panel, #aimread-toolbar, #aimread-selection-pop")) return;
     event.preventDefault();
     event.stopPropagation();
@@ -3755,17 +4022,7 @@
       return;
     }
 
-    try {
-      const result = await STORE.saveWord(payload);
-      await refreshData();
-      renderPanel();
-      highlightSavedWords();
-      toast(result.duplicate ? "Already saved today. Existing card merged / count updated." : "Word Picker saved word.");
-    } catch (error) {
-      if (handleExtensionContextError(error)) return;
-      console.error("[AimReaderTracker] word picker save failed", error);
-      toast(error.message || "Word Picker save failed.");
-    }
+    openWordDraft(payload);
   }
 
   function disableWordPicker() {
@@ -3777,18 +4034,22 @@
   function wordPayloadFromPoint(clientX, clientY, clickedElement) {
     const caret = caretFromPoint(clientX, clientY);
     const textNode = normalizeTextNode(caret.node, caret.offset, clickedElement);
-    const word = textNode ? wordAroundOffset(textNode.nodeValue || "", caret.offset) : "";
-    const contextSource = textNode?.parentElement || clickedElement || state.articleRoot || document.body;
-    const block = contextSource?.closest?.("p, li, blockquote, article, main, section, div") || state.articleRoot || document.body;
-    const context = cleanText(block?.innerText || block?.textContent || "");
-    const source = sourceMeta();
+    const block = selectionBlock(textNode?.parentElement || clickedElement);
+    const source = selectionContext(block);
+    if (!source || !textNode || textNode.isConnected === false) return { word: "" };
+    const context = cleanText(block.innerText || block.textContent);
+    const offset = paragraphOffset(block, textNode, caret.offset);
+    const word = offset == null ? wordAroundOffset(textNode.nodeValue || "", caret.offset) : wordAroundOffset(context, offset);
+    if (!word) return { word: "" };
+    const sentence = sentenceFromContext(context, word, offset);
 
     return {
       word,
-      sentence: word ? sentenceFromContext(context, word) : "",
+      sentence,
+      original_sentence: sentence,
       context: trimText(context, 420),
-      source_title: source.source_title,
-      source_url: source.source_url,
+      source_title: "",
+      source_url: "",
       note: ""
     };
   }
@@ -3829,49 +4090,113 @@
       .sort((a, b) => a.distance - b.distance)[0]?.word || "";
   }
 
+  function selectionBlock(element) {
+    return element?.closest?.("p, li, blockquote, .article-paragraph") ||
+      element?.closest?.("article, main, section, div");
+  }
+
+  function paragraphOffset(block, container, offset) {
+    if (!block || !container || !document.createRange) return null;
+    try {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(block);
+      prefix.setEnd(container, offset);
+      // Preserve the normalized trailing space before a selected inline span.
+      return cleanText(prefix.toString() + "|").length - 1;
+    } catch {
+      return null;
+    }
+  }
+
+  function retireSelection() {
+    const pending = Boolean(state.selectionAnchor);
+    clearTimeout(state.selectionTimer);
+    hideSelectionPop();
+    if (pending) state.selectionAnchor = {context:null};
+    selectionObserver?.disconnect();
+    selectionObserver = null;
+    observedRoot = null;
+    renderGeneration += 1;
+  }
+
+  function selectionContext(block) {
+    syncRouteState();
+    if (!block?.isConnected || isHomeWithoutArticle() || block.closest?.(TRACKER_OWNED_ROOT_SELECTOR) ||
+        block.closest?.(READING_ACTIVITY_EXCLUDED_SELECTOR) ||
+        document.querySelector('.animate-shimmer, [aria-busy="true"], [data-paywall], .paywall')) return null;
+    const root = block.closest?.("article") || block.closest?.("main") || block;
+    if (observedRoot !== root) {
+      selectionObserver?.disconnect();
+      observedRoot = root;
+      renderGeneration += 1;
+      if (typeof MutationObserver === "function") {
+        selectionObserver = new MutationObserver(() => { renderGeneration += 1; });
+        selectionObserver.observe(root, {childList:true, characterData:true, subtree:true, attributes:true,
+          attributeFilter:["data-article-id", "aria-busy", "data-paragraph-index"]});
+      }
+    }
+    if (selectionObserver?.takeRecords().length) renderGeneration += 1;
+    // Browser identity only invalidates stale selections. No verified site
+    // protocol binds an article, render revision or new paragraph to it.
+    return Object.freeze({browserDocument, entry:window.navigation?.currentEntry?.id, href:location.href,
+      epoch:state.routeEpoch, root, renderGeneration, articleId:null, paragraphOwner:null});
+  }
+
+  function captureSelectionAnchor() {
+    const meta = selectionMeta();
+    if (!meta.text || !meta.block) return null;
+    const context = selectionContext(meta.block);
+    return Object.freeze({ ...meta, context });
+  }
+
   function selectionMeta() {
     const selection = window.getSelection();
     const rawText = cleanText(selection?.toString() || "");
     if (!selection || !selection.rangeCount || !rawText) return { text: rawText, sentence: "", context: "" };
 
-    const expandedWord = expandSelectionToFullWord(selection);
-    const text = cleanText(expandedWord || rawText);
     const rangeInfo = selectionTextNodeInfo(selection);
     const container = rangeInfo.textNode?.parentElement || (
       rangeInfo.range?.commonAncestorContainer?.nodeType === Node.TEXT_NODE
         ? rangeInfo.range.commonAncestorContainer.parentElement
         : rangeInfo.range?.commonAncestorContainer
     );
-    const block = container?.closest?.("p, li, blockquote, article, main, section, div") || state.articleRoot || document.body;
-    const context = cleanText(block.innerText || block.textContent || "");
-    const sentence = sentenceFromContext(rangeInfo.textNodeContent, text) || sentenceFromContext(context, text);
-    return { text, sentence, context: trimText(context, 420) };
-  }
-
-  function selectionPayload() {
-    const meta = selectionMeta();
-    const source = sourceMeta();
-    const payload = {
-      word: meta.text || "",
-      sentence: meta.sentence || "",
-      context: meta.context || "",
-      source_title: source.source_title,
-      source_url: source.source_url,
-      note: ""
+    const block = selectionBlock(container);
+    const { startContainer, startOffset, endContainer, endOffset } = rangeInfo.range;
+    const paragraph = cleanText(block?.innerText || block?.textContent || "");
+    const offset = paragraphOffset(block, startContainer, startOffset);
+    if (startContainer.isConnected === false || endContainer.isConnected === false ||
+        block?.contains?.(endContainer) === false || !paragraph.includes(rawText)) return { text: rawText };
+    const inParagraph = offset !== null && paragraph.slice(offset, offset + rawText.length) === rawText;
+    const text = inParagraph
+      ? expandSelectionToFullWord(rawText, paragraph, offset, offset + rawText.length)
+      : startContainer === endContainer
+        ? expandSelectionToFullWord(rawText, rangeInfo.textNodeContent, rangeInfo.startOffset, rangeInfo.endOffset)
+        : rawText;
+    const sentence = sentenceFromContext(paragraph, text, offset);
+    return {
+      text, rawText, sentence, context: trimText(paragraph, 420), paragraph, block, offset,
+      startContainer, startOffset, endContainer, endOffset
     };
-    return payload;
   }
 
-  function expandSelectionToFullWord(selection) {
-    const rawText = cleanText(selection?.toString() || "");
-    const rangeInfo = selectionTextNodeInfo(selection);
-    if (!rangeInfo.textNode || !rangeInfo.textNodeContent) {
-      return rawText;
-    }
+  function selectionPayload(requested = "") {
+    const anchor = state.selectionAnchor;
+    const current = captureSelectionAnchor();
+    const requestedWord = cleanText(requested);
+    if (!current?.context || !/[A-Za-z]/.test(current.text) ||
+        (requestedWord && requestedWord !== current.rawText && requestedWord !== current.text)) return {word:""};
+    if (anchor && (!anchor.context ||
+        Object.keys(current.context).some(key => anchor.context[key] !== current.context[key]) ||
+        ["block", "paragraph", "text", "offset", "startContainer", "startOffset", "endContainer", "endOffset"]
+          .some(key => anchor[key] !== current[key]))) return {word:""};
+    return {word:current.text, sentence:current.sentence, original_sentence:current.sentence,
+      context:current.sentence, source_title:"", source_url:"", note:""};
+  }
 
-    const text = rangeInfo.textNodeContent;
-    let left = clampOffset(Math.min(rangeInfo.startOffset, rangeInfo.endOffset), text);
-    let right = clampOffset(Math.max(rangeInfo.startOffset, rangeInfo.endOffset), text);
+  function expandSelectionToFullWord(rawText, text, startOffset, endOffset) {
+    if (!text) return rawText;
+    let left = clampOffset(Math.min(startOffset, endOffset), text);
+    let right = clampOffset(Math.max(startOffset, endOffset), text);
 
     if (left === right && rawText) right = clampOffset(left + rawText.length, text);
     if (left === right && left > 0 && isWordCharAt(text, left - 1)) left -= 1;
@@ -3944,20 +4269,26 @@
     return Math.max(0, Math.min(Number(offset) || 0, String(text || "").length));
   }
 
-  function sentenceFromContext(context, selected) {
+  function sentenceFromContext(context, selected, offset = null) {
     const clean = cleanText(context);
     if (!clean) return "";
-    const index = clean.toLowerCase().indexOf(cleanText(selected).toLowerCase().slice(0, 60));
+    const lower = clean.toLowerCase();
+    const term = cleanText(selected).toLowerCase();
+    let index = lower.indexOf(term);
+    if (offset !== null) {
+      const at = lower.lastIndexOf(term, offset);
+      if (at >= 0 && offset <= at + term.length) index = at;
+    }
     if (index < 0) return trimText(clean, 260);
     const before = clean.slice(0, index);
     const after = clean.slice(index + selected.length);
     const start = Math.max(before.lastIndexOf("."), before.lastIndexOf("?"), before.lastIndexOf("!"), before.lastIndexOf("。"));
     const endMarks = [after.indexOf("."), after.indexOf("?"), after.indexOf("!"), after.indexOf("。")].filter(pos => pos >= 0);
     const end = endMarks.length ? index + selected.length + Math.min(...endMarks) + 1 : clean.length;
-    return trimText(clean.slice(start + 1, end).trim(), 300);
+    return clean.slice(start + 1, end).trim();
   }
 
-  function showSelectionPop() {
+  function showSelectionPop(anchor = captureSelectionAnchor()) {
     const pop = document.getElementById("aimread-selection-pop");
     const selection = window.getSelection();
     const text = cleanText(selection?.toString() || "");
@@ -3965,6 +4296,7 @@
       hideSelectionPop();
       return;
     }
+    state.selectionAnchor = anchor;
     const rect = selection.getRangeAt(0).getBoundingClientRect();
     pop.style.left = `${Math.min(window.innerWidth - 20, Math.max(12, rect.left))}px`;
     pop.style.top = `${Math.max(12, rect.top - 48)}px`;
@@ -3972,6 +4304,7 @@
   }
 
   function hideSelectionPop() {
+    state.selectionAnchor = null;
     const pop = document.getElementById("aimread-selection-pop");
     if (pop) pop.style.display = "none";
   }
@@ -4016,81 +4349,6 @@
     return item?.word || "Word";
   }
 
-  function exportJson() {
-    downloadText(`${EXPORT_PREFIX}-${STORE.dateKey()}.json`, STORE.exportJson(state.data), "application/json");
-  }
-
-  function exportCsv() {
-    downloadText(`${EXPORT_PREFIX}-${STORE.dateKey()}.csv`, STORE.exportCsv(state.data), "text/csv;charset=utf-8");
-  }
-
-  async function validateImportJson() {
-    const input = document.getElementById("aimread-import-json-file");
-    const file = input?.files?.[0];
-    if (!file) {
-      setImportStatus("Choose a JSON backup file first.");
-      return;
-    }
-
-    try {
-      const payload = JSON.parse(await file.text());
-      const report = validateImportPayload(payload);
-      setImportStatus(`Valid backup. Would import ${report.summary}. No data was changed.`);
-      toast("Backup JSON validated. No data imported.");
-    } catch (error) {
-      console.error("[AimReaderTracker] import validation failed", error);
-      setImportStatus(error.message || "Import validation failed.");
-      toast("Import validation failed.");
-    }
-  }
-
-  function validateImportPayload(payload) {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      throw new Error("Backup must be a JSON object.");
-    }
-
-    const source = payload.data && typeof payload.data === "object" ? payload.data : payload;
-    const collections = ["words", "reading_sessions", "video_sessions", "review_tasks", "daily_stats"];
-    const counts = {};
-    let found = false;
-
-    for (const collection of collections) {
-      const rows = source[collection];
-      if (rows == null) {
-        counts[collection] = 0;
-        continue;
-      }
-      if (!Array.isArray(rows)) throw new Error(`${collection} must be an array.`);
-      rows.forEach((row, index) => validateImportRow(collection, row, index));
-      counts[collection] = rows.length;
-      found = true;
-    }
-
-    if (!found) throw new Error("Backup has no recognized tracker collections.");
-
-    return {
-      counts,
-      summary: collections.map(collection => `${counts[collection]} ${collection}`).join(", ")
-    };
-  }
-
-  function validateImportRow(collection, row, index) {
-    if (!row || typeof row !== "object" || Array.isArray(row)) {
-      throw new Error(`${collection}[${index}] must be an object.`);
-    }
-    if (collection === "words" && !cleanText(row.word || row.expression || row.text)) {
-      throw new Error(`words[${index}] needs word or expression.`);
-    }
-    if (collection === "review_tasks" && (!row.item_id || !row.review_stage)) {
-      throw new Error(`review_tasks[${index}] needs item_id and review_stage.`);
-    }
-  }
-
-  function setImportStatus(message) {
-    const status = document.querySelector("[data-import-status]");
-    if (status) status.textContent = message;
-  }
-
   function downloadText(filename, text, type) {
     const blob = new Blob([type.includes("csv") ? "\ufeff" + text : text], { type });
     const url = URL.createObjectURL(blob);
@@ -4111,17 +4369,28 @@
     const clean = trimText(text, 500);
     const controller = globalThis.AimReadSpeech;
     if (!clean || typeof controller?.speak !== "function") {
-      toast("Pronunciation is unavailable in this browser.");
+      toast(GENERIC_SPEECH_UNAVAILABLE_MESSAGE);
       return false;
     }
     try {
       const started = await controller.speak(clean);
-      if (!started) toast("Pronunciation is unavailable in this browser.");
+      if (!started) toast(speechFailureMessage(controller));
       return started;
     } catch {
-      toast("Pronunciation is unavailable in this browser.");
+      toast(GENERIC_SPEECH_UNAVAILABLE_MESSAGE);
       return false;
     }
+  }
+
+  function speechFailureMessage(controller) {
+    try {
+      if (controller?.getDiagnostics?.().blockedReason === NO_SAFE_LOCAL_VOICE_REASON) {
+        return SAFE_LOCAL_VOICE_MESSAGE;
+      }
+    } catch {
+      // Diagnostics are optional; retain the generic failure message.
+    }
+    return GENERIC_SPEECH_UNAVAILABLE_MESSAGE;
   }
 
   function updateProgress() {
@@ -4160,74 +4429,6 @@
   function handleManagedScroll(event) {
     scheduleProgressUpdate();
     if (event?.currentTarget === state.managedScrollContainer) noteReadingActivity(event, "scroll");
-  }
-
-  function detectReadingProgress() {
-    if (isReadingContentLoading()) {
-      scheduleReadingReadyRetry();
-      return { progress_percent: null, progress_percent_source: "loading" };
-    }
-    const nativeProgress = detectNativeReadingProgressPercent();
-    if (nativeProgress !== null) return { progress_percent: nativeProgress, progress_percent_source: "native" };
-    const progressbarProgress = detectProgressbarPercent();
-    if (progressbarProgress !== null) return { progress_percent: progressbarProgress, progress_percent_source: "progressbar" };
-    const scrollProgress = scrollProgressPercent();
-    if (scrollProgress !== null) return { progress_percent: scrollProgress, progress_percent_source: "scroll" };
-    return { progress_percent: null, progress_percent_source: "unknown" };
-  }
-
-  function detectNativeReadingProgressPercent() {
-    const nodes = [
-      ...document.querySelectorAll("article header, main header, [role='main'] header, article, main, [role='main']"),
-      state.articleRoot
-    ].filter(Boolean);
-    const seen = new Set();
-    for (const node of nodes) {
-      if (seen.has(node) || node.closest?.('[data-aim-tracker-root="true"], #aimread-panel, #aimread-toolbar')) continue;
-      seen.add(node);
-      const lines = textWithoutTrackerUi(node)
-        .slice(0, 1600)
-        .split(/\n+/)
-        .map(cleanText)
-        .filter(Boolean);
-      for (const line of lines) {
-        const progress = parseNativeProgressLine(line);
-        if (progress !== null) return progress;
-      }
-    }
-    return null;
-  }
-
-  function parseNativeProgressLine(line) {
-    const matches = [...String(line || "").matchAll(/(100|[1-9]?\d)(?:\.\d+)?\s*%/g)];
-    if (!matches.length || matches.length > 3) return null;
-    for (const match of matches) {
-      const index = match.index || 0;
-      const snippet = cleanText(line.slice(Math.max(0, index - 50), index + 70));
-      const hasReadingContext = /read|reading|progress|completed|complete|\u5df2\u770b|\u5df2\u8bfb|\u5df2\u8bfb\u5b8c|\u5b8c\u6210/i.test(snippet);
-      const looksLikeShortStatus = snippet.length <= 110 && /(\d+\s*(min|m|h)|\u5206|\u5c0f\u65f6|\||\/|-)/i.test(snippet);
-      if (hasReadingContext || looksLikeShortStatus) return normalizeProgressPercent(match[0]);
-    }
-    return null;
-  }
-
-  function detectProgressbarPercent() {
-    const widgets = [
-      ...document.querySelectorAll('[role="progressbar"][aria-valuenow], progress[value]')
-    ];
-    for (const widget of widgets) {
-      if (widget.closest?.('[data-aim-tracker-root="true"], #aimread-panel, #aimread-toolbar')) continue;
-      if (widget.matches("progress")) {
-        const max = Number(widget.getAttribute("max") || 1) || 1;
-        const value = Number(widget.getAttribute("value") || widget.value || 0);
-        return normalizeProgressPercent((value / max) * 100);
-      }
-      const min = Number(widget.getAttribute("aria-valuemin") || 0) || 0;
-      const max = Number(widget.getAttribute("aria-valuemax") || 100) || 100;
-      const value = Number(widget.getAttribute("aria-valuenow"));
-      if (Number.isFinite(value) && max > min) return normalizeProgressPercent(((value - min) / (max - min)) * 100);
-    }
-    return null;
   }
 
   function scrollProgressPercent(container = syncManagedScrollContainer()) {
@@ -4317,26 +4518,7 @@
   }
 
   function isReadingContentLoading() {
-    if (!isAimDailyFeedPage()) return false;
-    if (Date.now() - state.routeLoadingStartedAt > READING_READY_TIMEOUT_MS) return false;
-    if (document.querySelector(".animate-shimmer")) return true;
-    const textLength = textWithoutTrackerUi(state.articleRoot || document.querySelector("article, main, [role='main']") || document.body).length;
-    return textLength < Number(CONFIG.reading?.minArticleChars || 300);
-  }
-
-  function scheduleReadingReadyRetry() {
-    const routeIdentity = state.routeIdentity || currentRouteIdentity();
-    if (state.readingRetryTimer && state.readingRetryRouteIdentity === routeIdentity) return;
-    clearReadingRetryTimer();
-    state.readingRetryRouteIdentity = routeIdentity;
-    state.readingRetryTimer = setTimeout(() => {
-      state.readingRetryTimer = null;
-      state.readingRetryRouteIdentity = "";
-      if (routeIdentity !== currentRouteIdentity()) return;
-      refreshArticleRoot({ skipRouteCheck: true });
-      scheduleProgressUpdate();
-      if (state.selectedTab === "reading") renderPanel();
-    }, 1200);
+    return Boolean(document.querySelector('.animate-shimmer, [aria-busy="true"]'));
   }
 
   function normalizeProgressPercent(value) {
@@ -4370,32 +4552,8 @@
   }
 
   function isSameReadingSource(item, article) {
-    const currentUrl = sourceIdentity(article.source_url);
-    const itemUrl = sourceIdentity(item.source_url);
-    if (currentUrl && itemUrl && currentUrl === itemUrl) return true;
-
-    const currentArticle = cleanText(article.article_id || "").toLowerCase();
-    const itemArticle = cleanText(item.article_id || "").toLowerCase();
-    if (currentArticle && itemArticle) return currentArticle === itemArticle;
-
-    const currentEpisode = cleanText(article.episode_id || "").toLowerCase();
-    const itemEpisode = cleanText(item.episode_id || "").toLowerCase();
-    if (currentEpisode && itemEpisode) return currentEpisode === itemEpisode;
-
-    const currentTitle = cleanSourceTitle(article.source_title).toLowerCase();
-    const itemTitle = cleanSourceTitle(item.source_title).toLowerCase();
-    return Boolean(currentTitle && itemTitle && currentTitle === itemTitle);
-  }
-
-  function sourceIdentity(url) {
-    try {
-      const parsed = new URL(url);
-      parsed.hash = "";
-      parsed.searchParams.sort();
-      return parsed.href.toLowerCase();
-    } catch {
-      return cleanText(url || "").toLowerCase();
-    }
+    if (item.article_id && article.article_id) return item.article_id === article.article_id;
+    return Boolean(article.source_url && item.source_url === article.source_url);
   }
 
   function estimateWordsReadFromProgress(articleTotalWords, startPercent, endPercent) {
@@ -4557,6 +4715,9 @@
   }
 
   function visibleArticleTitle() {
+    const scope = isAimDailyFeedPage() && articleContentRoot();
+    const title = scope?.querySelector?.(AIM_READER_ARTICLE_TITLE_SELECTOR) || scope?.querySelector?.("h1");
+    if (title) return cleanSourceTitle(title.textContent);
     return cleanSourceTitle(
       document.querySelector(AIM_READER_ARTICLE_TITLE_SELECTOR)?.textContent ||
       document.querySelector("article h1")?.textContent ||
@@ -4567,202 +4728,10 @@
     );
   }
 
-  function articleMetadataTextBundle() {
-    const nodes = [
-      document.querySelector("article header"),
-      document.querySelector("main header"),
-      document.querySelector("[role='main'] header"),
-      document.querySelector("article"),
-      document.querySelector("main"),
-      document.querySelector("[role='main']"),
-      state.articleRoot
-    ].filter(Boolean);
-    const parts = [
-      visibleArticleTitle(),
-      metaContent("meta[property='og:title']"),
-      metaContent("meta[name='twitter:title']")
-    ];
-
-    nodes.forEach(node => {
-      const text = textWithoutTrackerUi(node);
-      if (text) parts.push(text.slice(0, 2500));
-    });
-
-    return [...new Set(parts
-      .flatMap(part => String(part || "").split(/\n+/).map(cleanText))
-      .filter(Boolean))]
-      .join("\n");
-  }
-
-  function extractAuthorLine(metadataText) {
-    const maxLength = 200;
-    const safeAuthorLine = value => {
-      const text = cleanText(value);
-      if (!text || text.length > maxLength) return "";
-      return text;
-    };
-    const lines = String(metadataText || "")
-      .split(/\n+/)
-      .map(cleanText)
-      .filter(Boolean);
-    const combined = lines
-      .map(line => line.match(/(written by.{1,90}?)(?:\s+\/\s+|\s+)(directed by.{1,90}?)(?=$|\s{2,}|[.!?]\s+[A-Z])/i)?.[0] || "")
-      .map(safeAuthorLine)
-      .find(Boolean);
-    if (combined) return combined;
-    const written = lines
-      .map(line => line.match(/written by.{1,90}?(?=$|\s{2,}|[.!?]\s+[A-Z])/i)?.[0] || "")
-      .map(safeAuthorLine)
-      .find(Boolean) || "";
-    const directed = lines
-      .map(line => line.match(/directed by.{1,90}?(?=$|\s{2,}|[.!?]\s+[A-Z])/i)?.[0] || "")
-      .map(safeAuthorLine)
-      .find(Boolean) || "";
-    return safeAuthorLine([written, directed].filter(Boolean).join(" / "));
-  }
-
-  function parseArticleTotalWords(metadataText) {
-    const match = String(metadataText || "").match(/([\d,]+)\s+words\s+total/i);
-    if (!match) return 0;
-    return Number(match[1].replace(/,/g, "")) || 0;
-  }
-
-  function parseEstimatedReadMinutes(metadataText) {
-    const match = String(metadataText || "").match(/(\d+)\s+min\s+read/i);
-    return match ? Number(match[1]) || 0 : 0;
-  }
-
-  function parseEpisodeMetadata(text) {
-    const match = String(text || "").match(/S(\d{2})E(\d{2})/i);
-    if (!match) return { episode_id: "", season: 0, episode: 0, source_type: "article" };
-    const season = Number(match[1]);
-    const episode = Number(match[2]);
-    return {
-      episode_id: `friends_s${match[1].toLowerCase()}e${match[2].toLowerCase()}`,
-      season,
-      episode,
-      source_type: "friends_episode"
-    };
-  }
-
-  function extractArticleMetadata(explicitTitle = "", explicitUrl = "") {
-    const metadataText = articleMetadataTextBundle();
-    const visibleTitle = visibleArticleTitle();
-    const source = sourceMeta(explicitTitle || visibleTitle, explicitUrl);
-    const articleTotalWords = parseArticleTotalWords(metadataText);
-    const estimatedReadMinutes = parseEstimatedReadMinutes(metadataText);
-    const episodeMeta = parseEpisodeMetadata(`${source.source_title}\n${metadataText}`);
-    const dailyFeedMeta = extractAimDailyFeedMetadata(metadataText, source, articleTotalWords);
-    return {
-      source_title: source.source_title,
-      source_url: source.source_url,
-      source_author_line: extractAuthorLine(metadataText),
-      estimated_read_minutes: estimatedReadMinutes,
-      article_total_words: articleTotalWords,
-      article_total_words_source: articleTotalWords ? "metadata" : "",
-      ...dailyFeedMeta,
-      source_type: dailyFeedMeta.source_type || episodeMeta.source_type,
-      episode_id: episodeMeta.episode_id,
-      season: episodeMeta.season,
-      episode: episodeMeta.episode
-    };
-  }
-
   function isAimDailyFeedPage() {
     const host = location.hostname.toLowerCase();
     return (host === "aim-read.top" || host === "www.aim-read.top") &&
       location.pathname.toLowerCase().startsWith("/daily-feed/");
-  }
-
-  function extractAimDailyFeedMetadata(metadataText, source, articleTotalWords) {
-    if (!isAimDailyFeedPage()) return {};
-    const articleId = dailyFeedArticleId();
-    const categoryId = new URLSearchParams(location.search).get("categoryId") ||
-      new URLSearchParams(location.search).get("category_id") ||
-      "";
-    const totalWords = articleTotalWords || parseArticleTotalWords(metadataText);
-    return {
-      source_type: "aim_daily_feed",
-      article_id: articleId,
-      category_id: cleanText(categoryId),
-      source_title_en: extractEnglishTitle(metadataText, source.source_title),
-      source_display_name: extractSourceDisplayName(metadataText),
-      chapter_number: parseChapterNumber(metadataText),
-      total_words: totalWords
-    };
-  }
-
-  function dailyFeedArticleId() {
-    const match = location.pathname.match(/\/daily-feed\/([^/?#]+)/i);
-    return match ? decodeURIComponent(match[1]) : "";
-  }
-
-  function extractEnglishTitle(metadataText, currentTitle) {
-    const current = cleanEnglishTitleCandidate(currentTitle);
-    if (current) return current;
-    const lines = String(metadataText || "")
-      .split(/\n+/)
-      .map(cleanText)
-      .map(cleanEnglishTitleCandidate)
-      .filter(Boolean);
-    return lines[0] || "";
-  }
-
-  function cleanEnglishTitleCandidate(value) {
-    let text = cleanText(value);
-    const episodeTitle = text.match(/\bS\d{2}E\d{2}\b.*$/i);
-    if (episodeTitle) text = episodeTitle[0];
-    text = text.replace(/^(?:\d{1,3}%\s*)+\d*/g, "").trim();
-    if (!text || text.length > 160) return "";
-    if (!/[A-Za-z]/.test(text)) return "";
-    if (/%|words\s+total|min\s+read|written by|directed by|progress|completed/i.test(text)) return "";
-    return text;
-  }
-
-  function extractSourceDisplayName(metadataText) {
-    const siteName = metaContent("meta[property='og:site_name']");
-    if (siteName) return cleanText(siteName);
-    const line = String(metadataText || "")
-      .split(/\n+/)
-      .map(cleanText)
-      .find(item => /source|来源|出处/i.test(item) && item.length <= 120);
-    return line ? line.replace(/^(source|来源|出处)\s*[:：-]?\s*/i, "") : "";
-  }
-
-  function parseChapterNumber(metadataText) {
-    const text = String(metadataText || "");
-    const chapter = text.match(/(?:chapter|chap\.?|第)\s*(\d{1,4}(?:\.\d{1,4})?)/i);
-    if (chapter) return chapter[1];
-    const episode = text.match(/\bS(\d{2})E(\d{2})\b/i);
-    if (episode) return `${Number(episode[1])}.${Number(episode[2])}`;
-    return "";
-  }
-
-  function currentSourceTitle(explicitTitle = "") {
-    const candidates = [
-      explicitTitle,
-      visibleArticleTitle(),
-      metaContent("meta[property='og:title']"),
-      metaContent("meta[name='twitter:title']"),
-      document.title
-    ];
-
-    const meaningful = candidates
-      .map(cleanSourceTitle)
-      .find(title => title && !isGenericSourceTitle(title));
-
-    return meaningful || cleanSourceTitle(document.title) || sourceHostname(location.href) || "Untitled";
-  }
-
-  function currentSourceUrl(explicitUrl = "") {
-    return String(explicitUrl || location.href || "").trim();
-  }
-
-  function sourceMeta(explicitTitle = "", explicitUrl = "") {
-    return {
-      source_title: currentSourceTitle(explicitTitle),
-      source_url: currentSourceUrl(explicitUrl)
-    };
   }
 
   function trimText(text, max) {

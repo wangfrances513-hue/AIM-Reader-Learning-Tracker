@@ -65,6 +65,7 @@
   function compareVoices(left, right) {
     return normalizeVoiceName(left?.name).localeCompare(normalizeVoiceName(right?.name), "en") ||
       normalizeLanguage(left?.lang).localeCompare(normalizeLanguage(right?.lang), "en") ||
+      normalizeVoiceName(left?.voiceURI).localeCompare(normalizeVoiceName(right?.voiceURI), "en") ||
       String(Boolean(right?.localService)).localeCompare(String(Boolean(left?.localService)));
   }
 
@@ -81,26 +82,16 @@
   }
 
   function resolvePreferredEnglishVoice(voices) {
-    const normalEnglishVoices = (Array.isArray(voices) ? voices : [])
-      .filter(isNormalEnglishVoice);
-    const localEnglishVoices = normalEnglishVoices.filter(voice => voice.localService === true);
+    const localEnglishVoices = (Array.isArray(voices) ? voices : [])
+      .filter(voice => voice?.localService === true && isNormalEnglishVoice(voice));
 
-    if (!normalEnglishVoices.length) return null;
+    if (!localEnglishVoices.length) return null;
 
     return exactVoice(localEnglishVoices, "Samantha", "en-US") ||
-      exactVoice(normalEnglishVoices, "Samantha", "en-US") ||
       sortedMatches(localEnglishVoices, voice => isLanguage(voice, "en-US"))[0] ||
       exactVoice(localEnglishVoices, "Daniel", "en-GB") ||
       sortedMatches(localEnglishVoices, voice => isLanguage(voice, "en-GB"))[0] ||
-      exactVoice(normalEnglishVoices, "Google US English", "en-US") ||
-      exactVoice(normalEnglishVoices, "Google UK English Female", "en-GB") ||
-      sortedMatches(
-        normalEnglishVoices,
-        voice => isLanguage(voice, "en-US") && /\bgoogle\b/i.test(String(voice.name || ""))
-      )[0] ||
-      sortedMatches(normalEnglishVoices, voice => isLanguage(voice, "en-US"))[0] ||
-      sortedMatches(normalEnglishVoices, voice => isLanguage(voice, "en-GB"))[0] ||
-      sortedMatches(normalEnglishVoices, voice => normalizeLanguage(voice.lang).startsWith("en"))[0] ||
+      sortedMatches(localEnglishVoices, voice => normalizeLanguage(voice.lang).startsWith("en"))[0] ||
       null;
   }
 
@@ -139,7 +130,9 @@
       pitch: DEFAULT_PITCH,
       volume: DEFAULT_VOLUME,
       fallbackReason: "not-started",
-      duplicateSuppressed: false
+      duplicateSuppressed: false,
+      blocked: false,
+      blockedReason: ""
     });
 
     function availableVoices() {
@@ -162,7 +155,7 @@
     function waitForVoices(requestId) {
       const current = availableVoices();
       if (
-        current.length ||
+        resolvePreferredEnglishVoice(current) ||
         voiceWaitMs === 0 ||
         typeof synthesis?.addEventListener !== "function" ||
         typeof synthesis?.removeEventListener !== "function" ||
@@ -190,7 +183,7 @@
 
         const handleVoicesChanged = () => {
           const voices = availableVoices();
-          if (voices.length) finish(voices);
+          if (resolvePreferredEnglishVoice(voices)) finish(voices);
         };
         pendingVoiceWait = {
           requestId,
@@ -201,7 +194,7 @@
           synthesis.addEventListener("voiceschanged", handleVoicesChanged);
           timerId = setTimer(() => finish(availableVoices()), voiceWaitMs);
           const voices = availableVoices();
-          if (voices.length) finish(voices);
+          if (resolvePreferredEnglishVoice(voices)) finish(voices);
         } catch {
           finish(availableVoices());
         }
@@ -263,25 +256,42 @@
       if (requestId !== latestRequestId) return false;
 
       const selectedVoice = resolvePreferredEnglishVoice(voices);
+      if (!selectedVoice) {
+        lastDiagnostics = Object.freeze({
+          requestId,
+          selectedVoiceName: "",
+          selectedLanguage: DEFAULT_LANGUAGE,
+          selectedVoiceLocalService: false,
+          rate: DEFAULT_RATE,
+          pitch: DEFAULT_PITCH,
+          volume: DEFAULT_VOLUME,
+          fallbackReason: "no-trusted-local-english-voice",
+          duplicateSuppressed: false,
+          blocked: true,
+          blockedReason: "no-trusted-local-english-voice"
+        });
+        return false;
+      }
+
       const utterance = new Utterance(text);
-      utterance.lang = selectedVoice?.lang || DEFAULT_LANGUAGE;
+      utterance.lang = selectedVoice.lang || DEFAULT_LANGUAGE;
       utterance.rate = DEFAULT_RATE;
       utterance.pitch = DEFAULT_PITCH;
       utterance.volume = DEFAULT_VOLUME;
-      if (selectedVoice) utterance.voice = selectedVoice;
+      utterance.voice = selectedVoice;
 
       lastDiagnostics = Object.freeze({
         requestId,
-        selectedVoiceName: selectedVoice?.name || "",
+        selectedVoiceName: selectedVoice.name || "",
         selectedLanguage: utterance.lang,
-        selectedVoiceLocalService: Boolean(selectedVoice?.localService),
+        selectedVoiceLocalService: true,
         rate: utterance.rate,
         pitch: utterance.pitch,
         volume: utterance.volume,
-        fallbackReason: selectedVoice
-          ? (selectedVoice.localService ? "selected-local-english-voice" : "selected-nonlocal-english-voice")
-          : "browser-default-final-fallback",
-        duplicateSuppressed: false
+        fallbackReason: "selected-local-english-voice",
+        duplicateSuppressed: false,
+        blocked: false,
+        blockedReason: ""
       });
 
       const releaseOwnership = () => {
